@@ -7,7 +7,7 @@ use crate::storage::{GroupMediaAttachment, QuotaDetail};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -1336,6 +1336,79 @@ pub struct XiaodouSseAccumulator {
   pub finished: bool,
   pub error_code: Option<i64>,
   pub error_msg: Option<String>,
+  /// 本轮流内已见过的富媒体卡片键（item_id/链接）：同一批卡片会通过"过程消息 +
+  /// 正式消息"两条消息各下发一遍（block_id 不同），按键去重避免内容重复显示
+  seen_card_media: HashSet<String>,
+}
+
+/// 提取 rich_media_layout_block（block_type=10084）内全部媒体项的唯一键：
+/// 优先 item_id，退化为跳转链接。用于跨消息的重复卡片去重。
+fn rich_media_block_keys(b: &Value) -> Vec<String> {
+  let mut keys = Vec::new();
+  if let Some(media) = b
+    .get("content")
+    .and_then(|c| c.get("rich_media_layout_block"))
+    .and_then(|r| r.get("media"))
+    .and_then(|m| m.as_array())
+  {
+    for item in media {
+      let obj = item.get("video").unwrap_or(item);
+      if let Some(id) = obj
+        .get("item_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        keys.push(id.to_string());
+        continue;
+      }
+      if let Some(u) = ["main_site_url", "host_page_url", "app_jump_url", "web_play_url"]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        keys.push(u.to_string());
+      }
+    }
+  }
+  keys
+}
+
+/// 按已见集合过滤 rich_media 块内重复的媒体项，返回 (过滤后的块, 是否整块已见应跳过)。
+/// 结构缺失（无 media）时原样返回不做过滤。
+fn filter_seen_card_media(b: &Value, seen: &HashSet<String>) -> (Value, bool) {
+  let mut clone = b.clone();
+  let media_node = clone
+    .get_mut("content")
+    .and_then(|c| c.get_mut("rich_media_layout_block"))
+    .and_then(|r| r.get_mut("media"))
+    .and_then(|m| m.as_array_mut());
+  let Some(media) = media_node else {
+    return (clone, false);
+  };
+  media.retain(|item| {
+    let obj = item.get("video").unwrap_or(item);
+    let key = obj
+      .get("item_id")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(String::from)
+      .or_else(|| {
+        ["main_site_url", "host_page_url", "app_jump_url", "web_play_url"]
+          .iter()
+          .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+          .map(|s| s.trim().to_string())
+          .filter(|s| !s.is_empty())
+      });
+    match key {
+      Some(k) => !seen.contains(&k),
+      None => true,
+    }
+  });
+  let skip = media.is_empty();
+  (clone, skip)
 }
 
 impl XiaodouSseAccumulator {
@@ -1445,7 +1518,24 @@ impl XiaodouSseAccumulator {
     overwrite_if_longer: bool,
     allow_prefix_replace: bool,
   ) {
-    for (idx, b) in blocks.iter().enumerate() {
+    for (idx, b_orig) in blocks.iter().enumerate() {
+      // 富媒体卡片跨消息去重：同一批卡片先经"过程消息"再经"正式消息"各下发一遍
+      //（block_id 不同），按媒体唯一键过滤重复项，只保留首次出现的卡片
+      let mut b: &Value = b_orig;
+      let mut filtered: Option<Value> = None;
+      if b_orig.get("block_type").and_then(|v| v.as_i64()) == Some(10084)
+        && !rich_media_block_keys(b_orig).is_empty()
+      {
+        let (clone, skip) = filter_seen_card_media(b_orig, &self.seen_card_media);
+        if skip {
+          continue;
+        }
+        for k in rich_media_block_keys(&clone) {
+          self.seen_card_media.insert(k);
+        }
+        filtered = Some(clone);
+        b = filtered.as_ref().unwrap();
+      }
       let bid = b
         .get("block_id")
         .and_then(|v| v.as_str())
@@ -3224,6 +3314,76 @@ mod tests {
     })];
     let txt = extract_text_from_blocks(&blocks);
     assert!(!txt.contains("无链接视频"), "无跳转链接的块不应输出文本: {txt}");
+  }
+
+  #[test]
+  fn duplicate_card_across_messages_is_deduped() {
+    // 真实场景：同一视频先经"过程消息"（无 control_info）再经"正式消息"各下发一遍，
+    // block_id 不同，按 item_id 去重后只显示一份
+    let mut acc = XiaodouSseAccumulator::new();
+    let card = |bid: &str| json!({
+      "block_type": 10084,
+      "block_id": bid,
+      "content": { "rich_media_layout_block": { "media": [
+        { "type": 2, "video": {
+          "item_id": "7720286886040645467",
+          "video_captions": "好舞不挑曲 #no.9",
+          "main_site_url": "https://www.iesdouyin.com/share/video/7720286886040645467"
+        }}
+      ]}}
+    });
+    acc.apply_content_blocks(&[card("2b785c13-fd2e")], false, true);
+    acc.apply_content_blocks(&[card("d2069b21-9999")], false, true);
+    let txt = acc.combined_text();
+    assert_eq!(
+      txt.matches("7720286886040645467").count(),
+      1,
+      "同一视频卡片应只出现一次: {txt}"
+    );
+  }
+
+  #[test]
+  fn card_block_with_multiple_items_dedupes_per_item() {
+    // 一块含多张卡片：重复下发整块跳过，但新视频仍正常渲染
+    let mut acc = XiaodouSseAccumulator::new();
+    acc.apply_content_blocks(
+      &[json!({
+        "block_type": 10084,
+        "block_id": "a1",
+        "content": { "rich_media_layout_block": { "media": [
+          { "type": 2, "video": {
+            "item_id": "111",
+            "video_captions": "视频一",
+            "main_site_url": "https://www.iesdouyin.com/share/video/111"
+          }}
+        ]}}
+      })],
+      false,
+      true,
+    );
+    acc.apply_content_blocks(
+      &[json!({
+        "block_type": 10084,
+        "block_id": "b2",
+        "content": { "rich_media_layout_block": { "media": [
+          { "type": 2, "video": {
+            "item_id": "111",
+            "video_captions": "视频一",
+            "main_site_url": "https://www.iesdouyin.com/share/video/111"
+          }},
+          { "type": 2, "video": {
+            "item_id": "222",
+            "video_captions": "视频二",
+            "main_site_url": "https://www.iesdouyin.com/share/video/222"
+          }}
+        ]}}
+      })],
+      false,
+      true,
+    );
+    let txt = acc.combined_text();
+    assert_eq!(txt.matches("/share/video/111").count(), 1, "已见视频应跳过: {txt}");
+    assert!(txt.contains("/share/video/222"), "新视频应正常渲染: {txt}");
   }
 
   #[test]
