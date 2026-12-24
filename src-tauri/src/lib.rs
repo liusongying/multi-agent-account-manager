@@ -3194,6 +3194,110 @@ async fn inline_snapshot_stylesheets(html: String, src_url: &str) -> String {
   out
 }
 
+/// 预览快照统一后处理：注入原站 base、禁用外链脚本、内联外链 CSS、
+/// 并注入自适应样式（内容随预览窗口大小缩放，不再出现固定宽度横排）
+async fn prepare_html_snapshot(html: String, src_url: &str) -> String {
+  // 1) 注入 <base href="原站">：相对路径的 CSS/图片按原站解析；
+  //    快照可能自带无 href 的 <base target="_blank">，在其内部补 href
+  let html = {
+    let origin = tauri::Url::parse(src_url)
+      .map(|u| u.origin().ascii_serialization())
+      .unwrap_or_default();
+    let base_href = format!("{origin}/");
+    let lower = html.to_ascii_lowercase();
+    if let Some(start) = lower.find("<base") {
+      let tag_end = start + lower[start..].find('>').unwrap_or(4);
+      if lower[start..=tag_end].contains("href=") {
+        html
+      } else {
+        let insert_at = start + "<base".len();
+        format!(
+          "{} href=\"{}\"{}",
+          &html[..insert_at],
+          base_href,
+          &html[insert_at..]
+        )
+      }
+    } else {
+      let base_tag = format!(r#"<base href="{base_href}">"#);
+      match lower.find("<head>") {
+        Some(pos) => {
+          let insert_at = pos + "<head>".len();
+          format!("{}{}{}", &html[..insert_at], base_tag, &html[insert_at..])
+        }
+        None => format!("{}{}", base_tag, html),
+      }
+    }
+  };
+
+  // 2) 禁用外链脚本（如财新 redirect.js 会把预览页跳回官网）；
+  //    只把 <script src=...> 的 src 改成 data-src，内联脚本与 CSS/图片不受影响
+  let html = {
+    let mut out = html;
+    let mut cursor = 0usize;
+    loop {
+      let Some(rel) = out[cursor..].to_lowercase().find("<script") else {
+        break;
+      };
+      let tag_start = cursor + rel;
+      let Some(gt_rel) = out[tag_start..].find('>') else {
+        break;
+      };
+      let tag_end = tag_start + gt_rel;
+      let seg = out[tag_start..tag_end].to_lowercase();
+      if let Some(src_rel) = seg.find(" src=") {
+        let src_at = tag_start + src_rel + 1;
+        out = format!("{}data-{}", &out[..src_at], &out[src_at..]);
+        cursor = tag_end + "data-".len() + 1;
+      } else {
+        cursor = tag_end + 1;
+      }
+    }
+    out
+  };
+
+  // 3) 移除快照自带的 CSP meta（否则注入的自适应脚本会被安全策略拦掉）
+  let html = {
+    let mut out = html;
+    let mut cursor = 0usize;
+    loop {
+      let lower = out.to_ascii_lowercase();
+      let Some(rel) = lower[cursor..].find("<meta") else {
+        break;
+      };
+      let tag_start = cursor + rel;
+      let Some(gt_rel) = lower[tag_start..].find('>') else {
+        break;
+      };
+      let tag_end = tag_start + gt_rel;
+      let seg = lower[tag_start..=tag_end].to_string();
+      let is_csp = seg.contains("content-security-policy");
+      if is_csp {
+        out = format!("{}{}", &out[..tag_start], &out[tag_end + 1..]);
+        cursor = tag_start;
+      } else {
+        cursor = tag_end + 1;
+      }
+    }
+    out
+  };
+
+  // 4) 外链 CSS 下载后内联（本地页面加载跨源 stylesheet 会被拦）
+  let html = inline_snapshot_stylesheets(html, src_url).await;
+
+  // 5) 注入自适应：测量页面内容实际宽度，整体缩放贴合窗口，不留横向滚动
+  let adaptive = r#"<meta name="viewport" content="width=device-width, initial-scale=1.0"><style>img,video,table,pre,iframe,canvas,svg{max-width:100%!important}</style><script>(function(){function widest(){var vw=window.innerWidth||0,mw=vw,els=document.body?document.body.getElementsByTagName('*'):[];for(var i=0;i<els.length;i++){var r=els[i].getBoundingClientRect();if(r.width>mw)mw=r.width;}return mw;}function fit(){var r=document.documentElement;r.style.zoom='';var vw=window.innerWidth||r.clientWidth||0;if(!vw)return;var mw=widest();if(mw>vw+2){r.style.zoom=String(Math.max(0.4,vw/mw));}var sw=r.scrollWidth;if(sw>vw+2){var z=parseFloat(r.style.zoom||'1');r.style.zoom=String(Math.max(0.3,z*vw/sw));}}window.addEventListener('resize',function(){clearTimeout(window.__dhFitT);window.__dhFitT=setTimeout(fit,120);});window.addEventListener('load',fit);document.addEventListener('DOMContentLoaded',fit);setTimeout(fit,80);setTimeout(fit,500);setTimeout(fit,1500);})();</script>"#;
+  let lower = html.to_ascii_lowercase();
+  if let Some(pos) = lower.rfind("</body>") {
+    format!("{}{}{}", &html[..pos], adaptive, &html[pos..])
+  } else if let Some(pos) = lower.find("<head>") {
+    let insert_at = pos + "<head>".len();
+    format!("{}{}{}", &html[..insert_at], adaptive, &html[insert_at..])
+  } else {
+    format!("{}{}", adaptive, html)
+  }
+}
+
 #[tauri::command]
 async fn open_media_html_in_browser(
   app: AppHandle,
@@ -3210,8 +3314,9 @@ async fn open_media_html_in_browser(
   let html = mgr
     .fetch_media_text_content(&app, url, provider_id, account_uuid)
     .await?;
+  let html = prepare_html_snapshot(html, &src_url).await;
 
-  // iOS：拉全文后交给原生层，用全屏 WKWebView（独立渲染，无主窗口 CSP 限制）展示
+  // iOS：交给原生层，用全屏 WKWebView 展示
   #[cfg(target_os = "ios")]
   {
     crate::platform::mobile::preview_html_file(&app, &html, "网页预览").await?;
@@ -3222,77 +3327,7 @@ async fn open_media_html_in_browser(
   // 不受主窗口 CSP 限制，网页脚本/样式/图片完整渲染）
   #[cfg(not(target_os = "ios"))]
   {
-    use std::time::Duration;
     use tauri::{WebviewUrl, WebviewWindowBuilder};
-    // 注入 <base href="原站">：快照 HTML 里的相对路径 CSS/图片需要按原站解析，
-    // 否则本地文件打开后丢失全部样式。快照可能自带无 href 的 <base target="_blank">
-    // 标签，这种情况在其内部补 href 而不是跳过。
-    let html = {
-      let origin = tauri::Url::parse(&src_url)
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_default();
-      let base_href = format!("{origin}/");
-      let lower = html.to_ascii_lowercase();
-      if let Some(start) = lower.find("<base") {
-        let tag_end = start + lower[start..].find('>').unwrap_or(4);
-        let tag_lower = &lower[start..=tag_end];
-        if tag_lower.contains("href=") {
-          html
-        } else {
-          let insert_at = start + "<base".len();
-          format!(
-            "{} href=\"{}\"{}",
-            &html[..insert_at],
-            base_href,
-            &html[insert_at..]
-          )
-        }
-      } else {
-        let base_tag = format!(r#"<base href="{base_href}">"#);
-        match lower.find("<head>") {
-          Some(pos) => {
-            let insert_at = pos + "<head>".len();
-            format!(
-              "{}{}{}",
-              &html[..insert_at],
-              base_tag,
-              &html[insert_at..]
-            )
-          }
-          None => format!("{}{}", base_tag, html),
-        }
-      }
-    };
-    // 禁用外部脚本（如财新 redirect.js 会把预览页跳回官网）：仅移除带 src 的
-    // <script> 标签的加载能力（src → data-src），CSS/图片/内联脚本不受影响
-    let html = {
-      let mut out = html;
-      let mut cursor = 0usize;
-      loop {
-        let Some(rel) = out[cursor..].to_lowercase().find("<script") else {
-          break;
-        };
-        let tag_start = cursor + rel;
-        let Some(gt_rel) = out[tag_start..].find('>') else {
-          break;
-        };
-        let tag_end = tag_start + gt_rel;
-        let seg = out[tag_start..tag_end].to_lowercase();
-        if let Some(src_rel) = seg.find(" src=") {
-          let src_at = tag_start + src_rel + 1;
-          out = format!("{}data-{}", &out[..src_at], &out[src_at..]);
-          cursor = tag_end + "data-".len() + 1;
-        } else {
-          cursor = tag_end + 1;
-        }
-      }
-      out
-    };
-    // 把 <link rel=stylesheet> 外链 CSS 下载后内联为 <style>：
-    // WKWebView 的 file:// 页面 img 可以跨源加载，但跨源 stylesheet 会被拦，
-    // 内联后样式完全本地生效。CSS 内部的相对资源地址改写为原站绝对地址。
-    let html = inline_snapshot_stylesheets(html, &src_url).await;
-
     let dir = app
       .path()
       .app_cache_dir()
