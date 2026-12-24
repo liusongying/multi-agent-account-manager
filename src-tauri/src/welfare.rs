@@ -462,15 +462,6 @@ pub fn resolve_welfare_base_url(fallback_url: Option<&str>) -> Option<(String, b
   None
 }
 
-/// 抽奖活动固定使用官方服务端（未配置官方服务端时的兜底地址）
-const LOTTERY_OFFICIAL_SERVER: &str = "https://api.diehao.top";
-
-/// 抽奖相关接口的 base url：优先官方服务端，其次调用方传入，最后回退官方默认地址
-fn lottery_base_url(fallback_url: Option<&str>) -> Option<(String, bool)> {
-  resolve_welfare_base_url(fallback_url)
-    .or_else(|| is_allowed_server_base(LOTTERY_OFFICIAL_SERVER).map(|clean| (clean, true)))
-}
-
 fn resolve_same_origin_token<'a>(
   fallback_url: Option<&str>,
   token: Option<&'a str>,
@@ -1118,7 +1109,7 @@ pub async fn fetch_current_lottery(
   token: Option<&str>,
   force: bool,
 ) -> LotteryCurrentPayload {
-  let Some((base_url, _)) = lottery_base_url(fallback_url) else {
+  let Some((base_url, _)) = resolve_welfare_base_url(fallback_url) else {
     return LotteryCurrentPayload::empty();
   };
 
@@ -1253,7 +1244,7 @@ pub async fn fetch_my_wins(
   fallback_url: Option<&str>,
   token: Option<&str>,
 ) -> MyWinsPayload {
-  let Some((base_url, _)) = lottery_base_url(fallback_url) else {
+  let Some((base_url, _)) = resolve_welfare_base_url(fallback_url) else {
     return MyWinsPayload::empty();
   };
   let Some(tok) = resolve_same_origin_token(fallback_url, token, &base_url) else {
