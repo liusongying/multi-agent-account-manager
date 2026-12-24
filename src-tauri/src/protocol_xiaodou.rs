@@ -189,38 +189,7 @@ pub fn parse_quota_summary(
     }
   }
 
-  let primary_total_str = primary_item
-    .and_then(|i| i.get("total_amount"))
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|s| !s.is_empty());
-  let primary_used_str = primary_item
-    .and_then(|i| i.get("used_amount"))
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|s| !s.is_empty());
   let primary_pct = primary_item
-    .and_then(|i| i.get("used_percent"))
-    .and_then(|v| v.as_u64())
-    .map(|n| n.min(100) as u8);
-
-  let extra_title = extra_item
-    .and_then(|i| i.get("title"))
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .map(|s| format!("{s}额度"));
-  let extra_total_str = extra_item
-    .and_then(|i| i.get("total_amount"))
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|s| !s.is_empty());
-  let extra_used_str = extra_item
-    .and_then(|i| i.get("used_amount"))
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|s| !s.is_empty());
-  let extra_pct = extra_item
     .and_then(|i| i.get("used_percent"))
     .and_then(|v| v.as_u64())
     .map(|n| n.min(100) as u8);
@@ -275,16 +244,40 @@ pub fn parse_quota_summary(
     computed_pct.map(|p| format!("已用 {p}%"))
   };
 
-  let plan_value = match (primary_used_str, primary_total_str) {
-    (Some(u), Some(t)) => format!("已用 {u} / {t}"),
-    _ => remaining_raw
-      .as_ref()
-      .map(|r| format!("剩余 {r}"))
-      .unwrap_or_else(|| "正常".to_string()),
+  let plan_value = if exhausted {
+    "已用尽".to_string()
+  } else if let Some(ref rem) = remaining_raw {
+    format!("剩余 {rem}")
+  } else if let Some(p) = computed_pct {
+    format!("已用 {p}%")
+  } else {
+    "正常".to_string()
   };
 
-  let extra_value = match (extra_used_str, extra_total_str) {
-    (Some(u), Some(t)) => Some(format!("已用 {u} / {t}")),
+  // 与官方 App 一致：主数值显示可用额度，分项显示“套餐 / 赠送”的剩余量
+  let thousands = |n: u64| -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+      if i > 0 && (s.len() - i) % 3 == 0 {
+        out.push(',');
+      }
+      out.push(ch);
+    }
+    out
+  };
+  let item_remain = |item: Option<&Value>| -> Option<u64> {
+    let item = item?;
+    let total = parse_comma_int(item.get("total_amount"))?;
+    let used = parse_comma_int(item.get("used_amount")).unwrap_or(0);
+    Some(total.saturating_sub(used))
+  };
+  let primary_remain = item_remain(primary_item);
+  let extra_remain = item_remain(extra_item);
+  let breakdown = match (primary_remain, extra_remain) {
+    (Some(p), Some(e)) => Some(format!("套餐 {} · 赠送 {}", thousands(p), thousands(e))),
+    (Some(p), None) => Some(format!("套餐 {}", thousands(p))),
+    (None, Some(e)) => Some(format!("赠送 {}", thousands(e))),
     _ => None,
   };
 
@@ -293,10 +286,10 @@ pub fn parse_quota_summary(
     plan_value,
     plan_subtext: end_date,
     plan_used_percent: primary_pct.or(computed_pct),
-    extra_label: if extra_value.is_some() { extra_title } else { None },
-    extra_value,
+    extra_label: breakdown,
+    extra_value: None,
     extra_subtext: None,
-    extra_used_percent: extra_pct,
+    extra_used_percent: None,
   });
 
   (quota_text, computed_pct, detail)
@@ -1045,9 +1038,13 @@ pub struct XiaodouSseAccumulator {
   block_order: Vec<String>,
   blocks: HashMap<String, XiaodouAccBlock>,
   full_text: String,
+  /// 已结束的回复段（小豆一次提问可能连续回复多条消息）
+  segments: Vec<String>,
   pub media: Vec<GroupMediaAttachment>,
   pub saw_media_creation: bool,
   pub saw_video_creation: bool,
+  /// 已收到过某条消息的结束标记（end_type=1），同一条流后面还可能继续下发新消息
+  pub replied_once: bool,
   pub finished: bool,
   pub error_code: Option<i64>,
   pub error_msg: Option<String>,
@@ -1202,7 +1199,8 @@ impl XiaodouSseAccumulator {
     }
   }
 
-  pub fn combined_text(&self) -> String {
+  /// 当前这一段（尚未结束的消息）的文本
+  fn current_segment_text(&self) -> String {
     let mut joined = String::new();
     for id in &self.block_order {
       let Some(block) = self.blocks.get(id) else {
@@ -1228,6 +1226,36 @@ impl XiaodouSseAccumulator {
     }
   }
 
+  /// 收尾当前消息段：把文本并入 segments，并清空当前段，等待下一段
+  fn finish_segment(&mut self) {
+    let seg = self.current_segment_text();
+    if !seg.trim().is_empty() {
+      self.segments.push(seg);
+    }
+    self.block_order.clear();
+    self.blocks.clear();
+    self.full_text.clear();
+  }
+
+  pub fn combined_text(&self) -> String {
+    self.segment_texts().join("\n\n")
+  }
+
+  /// 各段文本（按出现顺序），用于合并连续多次回复
+  pub fn segment_texts(&self) -> Vec<String> {
+    let mut parts: Vec<String> = self
+      .segments
+      .iter()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .collect();
+    let current = self.current_segment_text();
+    if !current.trim().is_empty() {
+      parts.push(current.trim().to_string());
+    }
+    parts
+  }
+
   pub fn push_event(&mut self, event_name: &str, raw_data: &str) -> bool {
     let trimmed_ev = event_name.trim();
     if trimmed_ev == "SSE_HEARTBEAT"
@@ -1237,7 +1265,18 @@ impl XiaodouSseAccumulator {
       return false;
     }
     if trimmed_ev == "SSE_REPLY_END" {
-      self.finished = true;
+      // 小豆一次提问可能连续回复多条消息：end_type=1 只是本条消息结束，
+      // end_type=2/3 才表示整个回答结束，所以这里不能直接结束读流
+      let end_type = serde_json::from_str::<Value>(raw_data.trim())
+        .ok()
+        .and_then(|v| v.get("end_type").and_then(|t| t.as_i64()))
+        .unwrap_or(3);
+      if end_type >= 2 {
+        self.finished = true;
+      } else {
+        self.replied_once = true;
+      }
+      self.finish_segment();
       return false;
     }
 
@@ -1410,6 +1449,13 @@ impl XiaodouSseAccumulator {
 
       if let Some(blocks) = val.get("content_block").and_then(|v| v.as_array()) {
         self.apply_content_blocks(blocks, false, false);
+      } else if let Some(blocks) = val
+        .get("content")
+        .and_then(|c| c.get("content_block"))
+        .and_then(|v| v.as_array())
+      {
+        // STREAM_MSG_NOTIFY 会把 content_block 嵌在 content 下，首字常通过这种帧下发
+        self.apply_content_blocks(blocks, false, true);
       }
     }
 
@@ -1848,8 +1894,18 @@ pub async fn send_and_stream_reply_in_channel(
   let mut stream_errored = false;
 
   loop {
-    match resp.chunk().await {
-      Ok(Some(bytes)) => {
+    // 空闲超时：小豆可能一条消息结束后停顿再继续回复，不能无限等待也不能过早放弃
+    let idle_limit = if acc.finished {
+      Duration::from_millis(800)
+    } else if acc.replied_once {
+      // 一条消息已结束，小豆可能还在思考下一段回复，给足等待时间避免截断
+      Duration::from_secs(120)
+    } else {
+      Duration::from_secs(60)
+    };
+    match tokio::time::timeout(idle_limit, resp.chunk()).await {
+      Err(_) => break,
+      Ok(Ok(Some(bytes))) => {
         for &b in bytes.iter() {
           if b == b'\n' {
             if line_buf.last() == Some(&b'\r') {
@@ -1874,8 +1930,8 @@ pub async fn send_and_stream_reply_in_channel(
           break;
         }
       }
-      Ok(None) => break,
-      Err(_e) => {
+      Ok(Ok(None)) => break,
+      Ok(Err(_e)) => {
         stream_errored = true;
         crate::protocol_client::evict_protocol_http_client(proxy_url);
         break;
@@ -2982,6 +3038,110 @@ mod tests {
     });
     assert!(acc.push_event("CHUNK_DELTA", &snapshot_chunk.to_string()));
     assert_eq!(acc.combined_text(), "我是豆包，你好！");
+  }
+
+  #[test]
+  fn sse_accumulator_keeps_first_char_from_nested_stream_msg_notify() {
+    let mut acc = XiaodouSseAccumulator::new();
+    // 真实帧：首字通过 STREAM_MSG_NOTIFY 下发，content_block 嵌在 content 下
+    let first_char = json!({
+      "content": {
+        "content_block": [{
+          "block_type": 10000,
+          "block_id": "send-user-message:50d907b3-c861-5f8e-bbbc-39a96b7a930e",
+          "content": { "text_block": { "text": "颖" } },
+          "is_finish": false,
+          "patch_type": 1
+        }],
+        "content_status": 100
+      }
+    });
+    assert!(acc.push_event("STREAM_MSG_NOTIFY", &first_char.to_string()));
+    assert_eq!(acc.combined_text(), "颖");
+
+    let delta1 = json!({
+      "message_id": "64944617305218562",
+      "patch_op": [{
+        "patch_object": 1,
+        "patch_type": 1,
+        "patch_value": {
+          "content_block": [{
+            "block_type": 10000,
+            "block_id": "send-user-message:50d907b3-c861-5f8e-bbbc-39a96b7a930e",
+            "content": { "text_block": { "text": "哥，在的，" } },
+            "is_finish": false,
+            "patch_type": 1
+          }]
+        }
+      }]
+    });
+    acc.push_event("STREAM_CHUNK", &delta1.to_string());
+    let delta2 = json!({
+      "message_id": "64944617305218562",
+      "patch_op": [{
+        "patch_object": 1,
+        "patch_type": 1,
+        "patch_value": {
+          "content_block": [{
+            "block_type": 10000,
+            "block_id": "send-user-message:50d907b3-c861-5f8e-bbbc-39a96b7a930e",
+            "content": { "text_block": { "text": "随时说。" } },
+            "is_finish": false,
+            "patch_type": 1
+          }]
+        }
+      }]
+    });
+    acc.push_event("STREAM_CHUNK", &delta2.to_string());
+    assert_eq!(acc.combined_text(), "颖哥，在的，随时说。");
+  }
+
+  #[test]
+  fn sse_accumulator_keeps_followup_segments_after_reply_end() {
+    let mut acc = XiaodouSseAccumulator::new();
+    let seg1 = json!({
+      "message_id": "m1",
+      "patch_op": [{
+        "patch_object": 1,
+        "patch_type": 1,
+        "patch_value": {
+          "content_block": [{
+            "block_type": 10000,
+            "block_id": "b1",
+            "content": { "text_block": { "text": "颖哥，我取一下当前北京时间。" } },
+            "patch_type": 1
+          }]
+        }
+      }]
+    });
+    acc.push_event("STREAM_CHUNK", &seg1.to_string());
+    // end_type=1 只表示本条消息结束，后面还会有下一条消息
+    acc.push_event("SSE_REPLY_END", &json!({ "end_type": 1 }).to_string());
+    assert!(!acc.finished);
+    assert_eq!(acc.combined_text(), "颖哥，我取一下当前北京时间。");
+
+    let seg2 = json!({
+      "message_id": "m2",
+      "patch_op": [{
+        "patch_object": 1,
+        "patch_type": 1,
+        "patch_value": {
+          "content_block": [{
+            "block_type": 10000,
+            "block_id": "b2",
+            "content": { "text_block": { "text": "现在是 03:15。" } },
+            "patch_type": 1
+          }]
+        }
+      }]
+    });
+    acc.push_event("STREAM_CHUNK", &seg2.to_string());
+    acc.push_event("SSE_REPLY_END", &json!({ "end_type": 2 }).to_string());
+    assert!(acc.finished);
+    assert_eq!(
+      acc.combined_text(),
+      "颖哥，我取一下当前北京时间。\n\n现在是 03:15。"
+    );
   }
 
   #[test]

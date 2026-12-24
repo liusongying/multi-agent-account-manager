@@ -1666,7 +1666,12 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         return
       }
       do {
-        try session.handle.write(contentsOf: bytes)
+        // write(contentsOf:) 需要 iOS 13.4+，低版本回退到非 throwing 的 write(_:)
+        if #available(iOS 13.4, *) {
+          try session.handle.write(contentsOf: bytes)
+        } else {
+          session.handle.write(bytes)
+        }
       } catch {
         jsDownloadSessions.removeValue(forKey: token)
         jsDownloadLock.unlock()

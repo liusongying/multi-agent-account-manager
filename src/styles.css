@@ -1072,6 +1072,7 @@ body,
 }
 
 .mini-quota-fill {
+  width: 0;
   height: 100%;
   border-radius: 999px;
   background: var(--primary);
@@ -1211,6 +1212,7 @@ body,
 }
 
 .quota-bar-fill {
+  width: 0;
   height: 100%;
   border-radius: 999px;
   background: var(--primary);
@@ -8467,8 +8469,8 @@ body,
 }
 
 .wx-quota-bar {
-  width: 38px;
-  height: 4px;
+  width: 56px;
+  height: 5px;
   border-radius: 999px;
   background: rgba(148, 163, 184, 0.24);
   overflow: hidden;
@@ -8477,6 +8479,7 @@ body,
 
 .wx-quota-bar > i {
   display: block;
+  width: 0;
   height: 100%;
   border-radius: 999px;
   background: #07c160;
@@ -10942,7 +10945,7 @@ body.wx-col-resizing * {
 }
 
 .wx-middle-col.is-narrow .wx-quota-bar {
-  width: 26px;
+  width: 40px;
 }
 
 .wx-middle-col.is-narrow .wx-quota-text-wide,

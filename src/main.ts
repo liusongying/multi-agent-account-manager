@@ -4331,13 +4331,15 @@ function buildSidebarQuotaSummary(
       const hasUsableExtra =
         Boolean(d.extraLabel || d.extraValue || d.extraUsedPercent !== null) &&
         !quotaState.extraDepleted;
-      const baseText = t("已用 {0}%", usedPct);
-      const wideText = hasUsableExtra ? `${baseText} · ${t("+额外")}` : baseText;
+      const planMain = tBackend(splitQuotaValue(d.planValue).main);
+      const showRemain = /^剩余/.test(planMain);
+      const baseText = showRemain ? planMain : t("已用 {0}%", usedPct);
+      const wideText = showRemain || !hasUsableExtra ? baseText : `${baseText} · ${t("+额外")}`;
       return {
         tone,
         barPct: usedPct,
         wideText,
-        narrowText: `${usedPct}%`,
+        narrowText: showRemain ? planMain : `${usedPct}%`,
         resetText,
         title: [acc.quotaText ? tBackend(acc.quotaText) : wideText, d.planSubtext ? tBackend(d.planSubtext) : ""].filter(Boolean).join(" · "),
       };
@@ -4380,7 +4382,7 @@ function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummar
   if (!summary) return "";
   const barHtml =
     summary.barPct !== null
-      ? `<span class="wx-quota-bar ${summary.tone}"><i style="width:${summary.barPct}%"></i></span>`
+      ? `<span class="wx-quota-bar ${summary.tone}" data-bar-pct="${summary.barPct}"><i></i></span>`
       : "";
   const resetHtml = summary.resetText
     ? `<span class="wx-quota-reset">${escapeHtml(summary.resetText)}</span>`
@@ -4393,6 +4395,41 @@ function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummar
       ${resetHtml}
     </div>
   `;
+}
+
+// CSP 会拦截 HTML 内联 style 属性，导致进度条宽度失效（恒满）；这里在渲染后用 JS 写入宽度
+function applyQuotaBarFillWidth(track: HTMLElement): void {
+  const raw = track.getAttribute("data-bar-pct");
+  const pct = raw === null ? Number.NaN : Number(raw);
+  if (!Number.isFinite(pct)) return;
+  const fill = track.firstElementChild as HTMLElement | null;
+  if (!fill) return;
+  fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+}
+
+function applyQuotaBarWidths(root: ParentNode): void {
+  root.querySelectorAll<HTMLElement>("[data-bar-pct]").forEach(applyQuotaBarFillWidth);
+}
+
+const quotaBarWidthObserver = new MutationObserver((records) => {
+  for (const record of records) {
+    record.addedNodes.forEach((node) => {
+      if (!(node instanceof HTMLElement)) return;
+      if (node.hasAttribute("data-bar-pct")) applyQuotaBarFillWidth(node);
+      applyQuotaBarWidths(node);
+    });
+  }
+});
+
+function initQuotaBarWidthSync(): void {
+  applyQuotaBarWidths(document);
+  quotaBarWidthObserver.observe(document.body, { childList: true, subtree: true });
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", initQuotaBarWidthSync, { once: true });
+} else {
+  initQuotaBarWidthSync();
 }
 
 let activeQuotaHoverKey = "";
@@ -4648,31 +4685,39 @@ function isSponsorInSlot(item: SponsorItem, slot: "welfare" | "proxy_pool" | "ac
   return pls.includes(slot);
 }
 
+// 全局关闭赞助广告位：顶部横幅、左侧赞助专区、赞助商入口与弹窗、代理池/账号代理推荐
+const SPONSORS_ALL_DISABLED = true;
+
 function getActiveWelfareSponsors(): SponsorItem[] {
+  if (SPONSORS_ALL_DISABLED) return [];
   const sp = welfareState.sponsors;
   if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
   return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "welfare"));
 }
 
 function getActiveProxyPoolSponsors(): SponsorItem[] {
+  if (SPONSORS_ALL_DISABLED) return [];
   const sp = welfareState.sponsors;
   if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
   return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "proxy_pool"));
 }
 
 function getActiveAccountProxySponsors(): SponsorItem[] {
+  if (SPONSORS_ALL_DISABLED) return [];
   const sp = welfareState.sponsors;
   if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
   return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "account_proxy"));
 }
 
 function getActiveBannerSponsors(): SponsorItem[] {
+  if (SPONSORS_ALL_DISABLED) return [];
   const sp = welfareState.sponsors;
   if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
   return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "banner"));
 }
 
 function getActiveSidebarSponsors(): SponsorItem[] {
+  if (SPONSORS_ALL_DISABLED) return [];
   const sp = welfareState.sponsors;
   if (!sp || !sp.enabled || !Array.isArray(sp.items) || sp.items.length === 0) return [];
   return sp.items.filter((it) => it.enabled !== false && isSponsorInSlot(it, "sidebar_card"));
@@ -9170,17 +9215,21 @@ function renderQuotaDetailPanel(
   status: QuotaStatus,
   extraDepleted: boolean
 ): string {
-  const shortVal =
-    typeof detail.planUsedPercent === "number"
+  const planMain = tBackend(splitQuotaValue(detail.planValue).main);
+  // 额度以“剩余 X”为主数值时（如小豆），优先显示数字而不是已用百分比
+  const showRemain = /^剩余/.test(planMain);
+  const shortVal = showRemain
+    ? planMain
+    : typeof detail.planUsedPercent === "number"
       ? `${detail.planUsedPercent}%`
-      : tBackend(splitQuotaValue(detail.planValue).main);
+      : planMain;
   const clamped =
     typeof detail.planUsedPercent === "number"
       ? Math.max(0, Math.min(100, detail.planUsedPercent))
       : null;
   const barHtml =
     clamped !== null
-      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""}" style="width:${clamped}%"></div></div>`
+      ? `<div class="quota-bar-track ${status}" data-bar-pct="${clamped}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""}"></div></div>`
       : `<div class="quota-compact-spacer"></div>`;
 
   const rawReset = tBackend(detail.planSubtext ?? "");
@@ -15047,7 +15096,7 @@ function renderAccountRowHtml(
           : "account-sub";
       const barHtml =
         typeof acc.quotaPercent === "number"
-          ? `<span class="mini-quota-track"><span class="mini-quota-fill ${isEmpty ? "empty" : isLow ? "low" : ""}" style="width:${Math.max(0, Math.min(100, acc.quotaPercent))}%"></span></span>`
+          ? `<span class="mini-quota-track" data-bar-pct="${Math.max(0, Math.min(100, acc.quotaPercent))}"><span class="mini-quota-fill ${isEmpty ? "empty" : isLow ? "low" : ""}"></span></span>`
           : "";
       compactSubHtml = `<div class="${subClass}">${barHtml}<span class="quota-label-text">${escapeHtml(quotaLabel)}</span></div>`;
     }
@@ -16857,10 +16906,13 @@ function renderNativeDirectStageCard(
     const headerAvatar = headerAvatarUrl
       ? `<img src="${escapeHtml(headerAvatarUrl)}" alt="" class="cue-direct-avatar" />`
       : `<div class="cue-direct-logo">${renderProviderLogo(provider)}</div>`;
+    const quotaPlanValue = acc.quotaDetail ? tBackend(acc.quotaDetail.planValue) : "";
+    const quotaHasRemain = /^剩余/.test(quotaPlanValue);
     const cueQuotaLabel = acc.quotaDetail
       ? [
           tBackend(acc.quotaDetail.planLabel),
-          tBackend(acc.quotaDetail.planSubtext || acc.quotaDetail.planValue),
+          quotaHasRemain ? quotaPlanValue : "",
+          tBackend(acc.quotaDetail.planSubtext || (quotaHasRemain ? "" : acc.quotaDetail.planValue)),
           acc.quotaDetail.extraValue ? t("额外 {0}", tBackend(acc.quotaDetail.extraValue)) : "",
         ]
           .filter(Boolean)
