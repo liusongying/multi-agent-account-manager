@@ -1733,6 +1733,78 @@ impl SessionManager {
     }
   }
 
+  /// 按链接拉取文本内容（用于 HTML/文本附件的预览渲染），与保存下载共用同一
+  /// 代理/Cookie 通道；限制 5MB，仅接受 UTF-8 文本。
+  pub async fn fetch_media_text_content(
+    &self,
+    app: &AppHandle,
+    raw_url: String,
+    provider_id: Option<String>,
+    account_uuid: Option<String>,
+  ) -> Result<String, String> {
+    let trimmed = raw_url.trim().to_string();
+    if trimmed.is_empty() {
+      return Err("媒体地址为空".to_string());
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+      return Err("不支持的媒体链接协议".to_string());
+    }
+    let max_bytes: usize = 5 * 1024 * 1024;
+    let mut proxy_url: Option<Url> = None;
+    let mut fetch_pid: Option<ProviderId> = None;
+    let mut cookie_header = String::new();
+    if let (Some(pid), Some(uid)) = (
+      provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(ProviderId::parse),
+      account_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty()),
+    ) {
+      let locked = self.inner.lock().await;
+      if let Some(acc) = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == pid && a.uuid == uid)
+        .cloned()
+      {
+        proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)
+          .ok()
+          .flatten();
+        let base = base_account_key(&AccountKey {
+          provider_id: pid.clone(),
+          uuid: uid.to_string(),
+        });
+        cookie_header = if base.provider_id.is_cue() {
+          self.read_cue_cookie_header_for_key(app, &base).await.unwrap_or_default()
+        } else if base.provider_id.is_xiaodou() {
+          self.read_xiaodou_cookie_header_for_key(app, &base).await.unwrap_or_default()
+        } else {
+          self.read_protocol_cookie_header_for_key(app, &base).await.unwrap_or_default()
+        };
+        fetch_pid = Some(base.provider_id);
+      }
+    }
+    let pid_for_fetch = fetch_pid.unwrap_or_else(ProviderId::muse);
+    let mut resp = crate::protocol_client::fetch_media_response_with_timeout(
+      proxy_url.as_ref(),
+      &pid_for_fetch,
+      cookie_header.as_str(),
+      &trimmed,
+      120,
+    )
+    .await
+    .ok_or_else(|| "下载媒体失败，请检查网络或登录后重试".to_string())?;
+    let bytes = crate::protocol_client::read_media_bytes(&mut resp, max_bytes)
+      .await
+      .ok_or_else(|| "读取媒体数据失败或文件超过 5MB 上限".to_string())?;
+    String::from_utf8(bytes).map_err(|_| "文件不是有效的 UTF-8 文本，无法预览".to_string())
+  }
+
   #[cfg(mobile)]
   pub(super) async fn save_mobile_export(
     app: &AppHandle,

@@ -3,6 +3,35 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 
+// 旧 WKWebView（macOS 14 及以下）缺少 Map.getOrInsertComputed / getOrInsert
+// （2025 年新提案 API，pdf.js v6 依赖），这里补齐 polyfill 避免 PDF 预览报错
+{
+  const mapProto = Map.prototype as unknown as Record<string, unknown>;
+  if (typeof mapProto.getOrInsertComputed !== "function") {
+    mapProto.getOrInsertComputed = function (
+      this: Map<unknown, unknown>,
+      key: unknown,
+      callback: (key: unknown) => unknown
+    ) {
+      if (this.has(key)) return this.get(key);
+      const value = callback(key);
+      this.set(key, value);
+      return value;
+    };
+  }
+  if (typeof mapProto.getOrInsert !== "function") {
+    mapProto.getOrInsert = function (
+      this: Map<unknown, unknown>,
+      key: unknown,
+      defaultValue: unknown
+    ) {
+      if (this.has(key)) return this.get(key);
+      this.set(key, defaultValue);
+      return defaultValue;
+    };
+  }
+}
+
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
   return raw ? t(raw) : "";
@@ -812,6 +841,8 @@ type ModalMode =
       loadedBlobUrl?: string | null;
       pdfPages?: string[] | null;
       pdfPageCount?: number | null;
+      providerId?: string | null;
+      accountUuid?: string | null;
       error?: string | null;
     }
   | {
@@ -916,7 +947,13 @@ async function renderPdfPagesFromBytes(
           const canvas = document.createElement("canvas");
           canvas.width = Math.max(1, Math.round(viewport.width));
           canvas.height = Math.max(1, Math.round(viewport.height));
-          await page.render({ canvas, viewport }).promise;
+          // pdf.js v4 需要 canvasContext 参数（v6 的 canvas 简写不可用）
+          const ctx2d = canvas.getContext("2d");
+          if (!ctx2d) throw new Error("无法创建画布上下文");
+          await page.render({
+            canvasContext: ctx2d,
+            viewport,
+          }).promise;
           const pageUrl = await new Promise<string>((resolve) => {
             canvas.toBlob(
               (blob) => {
@@ -1576,7 +1613,6 @@ function renderMessageMediaHtml(
         canForwardToGroup
           ? `<button class="${cls}" type="button" data-media-attach-group="${escapeHtml(ctx!.groupId!)}" data-media-attach-cache="${safeCache}" data-media-attach-abs="${escapeHtml(rawAbs)}" data-media-attach-name="${safeName}" data-media-attach-mime="${safeMime}" data-media-attach-size="${m.sizeBytes ?? 0}">${tHtml("转发")}</button>`
           : "";
-      const sizeStr = formatFileBytes(m.sizeBytes);
       const readyBlob = m.localPath ? mediaObjectUrlCache.get(m.localPath) ?? "" : "";
       const imgSrc = readyBlob || m.url;
       const dimKey = m.localPath || m.url;
@@ -1656,38 +1692,25 @@ function renderMessageMediaHtml(
 
       const extBadge = mediaFileExtBadge(m);
       const canPreview = isMediaPreviewableDoc(m);
-      const snippet = m.textPreview
-        ? m.textPreview.trim().slice(0, 140)
-        : "";
       const previewUrl = m.localPath && m.url.startsWith("data:") ? "" : safeUrl;
+      // 与官方豆包一致的行内胶囊样式：文件名小标签，点击即预览，右侧仅保留一个小的保存图标
+      const chipAttrs =
+        `data-media-kind="${escapeHtml(m.kind === "document" ? "document" : "file")}" ` +
+        `data-media-url="${previewUrl}" data-media-cache="${safeCache}" data-media-mime="${safeMime}" ` +
+        `data-media-name="${safeName}" data-media-preview-text="${safePreview}" data-media-size="${m.sizeBytes ?? ""}" ` +
+        `data-media-provider="${escapeHtml(ctx?.providerId ?? "")}" data-media-account="${escapeHtml(ctx?.accountUuid ?? "")}"`;
+      const chipSave = m.localPath
+        ? `<button class="group-media-doc-chip-save" type="button" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" title="${tHtml("保存")}">↓</button>`
+        : canSaveRawUrl(m.url)
+          ? `<button class="group-media-doc-chip-save" type="button" ${saveMediaUrlAttrs(safeUrl, safeName, safeMime)} title="${tHtml("保存")}">↓</button>`
+          : "";
       return `
-        <div class="group-media-doc-card">
-          <div class="group-media-doc-head">
-            <span class="group-media-ext-badge">${escapeHtml(extBadge)}</span>
-            <div class="group-media-doc-meta">
-              <span class="group-media-doc-name" title="${safeName}">${safeName}</span>
-              ${sizeStr ? `<span class="group-media-doc-size">${escapeHtml(sizeStr)}</span>` : ""}
-            </div>
-          </div>
-          ${snippet ? `<div class="group-media-doc-snippet">${escapeHtml(snippet)}</div>` : ""}
-          <div class="group-media-doc-ops">
-            ${
-              canPreview
-                ? `<button class="mini-btn primary-text" type="button" data-media-preview-btn="1" data-media-kind="${escapeHtml(m.kind === "document" ? "document" : "file")}" data-media-url="${previewUrl}" data-media-cache="${safeCache}" data-media-mime="${safeMime}" data-media-name="${safeName}" data-media-preview-text="${safePreview}" data-media-size="${m.sizeBytes ?? ""}">${tHtml("预览")}</button>`
-                : ""
-            }
-            ${
-              m.localPath
-                ? `<button class="mini-btn" type="button" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}">${tHtml("保存")}</button>`
-                : ""
-            }
-            ${forwardBtnHtml("mini-btn")}
-            ${
-              !m.localPath && isSafeExternalHttpUrl(m.url)
-                ? `<a class="mini-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${tHtml("打开")}</a>`
-                : ""
-            }
-          </div>
+        <div class="group-media-doc-chips">
+          <span class="group-media-doc-chip${canPreview ? " clickable" : ""}" ${canPreview ? `data-media-preview-btn="1" ${chipAttrs}` : ""} title="${safeName}">
+            <span class="group-media-doc-chip-ext">${escapeHtml(extBadge)}</span>
+            <span class="group-media-doc-chip-name">${safeName}</span>
+          </span>
+          ${chipSave}
         </div>
       `;
     })
@@ -19858,7 +19881,30 @@ function bindGroupMessageRegionEvents(
       const isPdf =
         (mimeType || "").toLowerCase().includes("pdf") ||
         name.toLowerCase().endsWith(".pdf");
+      // HTML 网页文件：点预览直接跳系统浏览器（拉全文写临时文件打开），不弹预览卡片
+      const looksHtml =
+        (mimeType || "").toLowerCase().includes("html") ||
+        /^\s*<(!doctype|html)[\s>]/i.test(textPreview || "");
+      if (looksHtml && url) {
+        if (!isSafeExternalHttpUrl(url)) {
+          showInlineNotice(t("该文件没有可用链接，请先保存后手动打开。"));
+          return;
+        }
+        try {
+          await invoke("open_media_html_in_browser", {
+            url,
+            providerId: btn.dataset.mediaProvider || null,
+            accountUuid: btn.dataset.mediaAccount || null,
+          });
+          showInlineNotice(t("已在系统浏览器中打开"));
+        } catch (err) {
+          showInlineNotice(String(err));
+        }
+        return;
+      }
       const cachedPdf = localPath ? pdfPreviewPagesCache.get(localPath) : url ? pdfPreviewPagesCache.get(url) : undefined;
+      const providerId = btn.dataset.mediaSaveProvider || null;
+      const accountUuid = btn.dataset.mediaSaveAccount || null;
       const previewModal = {
         kind: "media-preview" as const,
         mediaKind,
@@ -19873,6 +19919,8 @@ function bindGroupMessageRegionEvents(
         loadedBlobUrl: localPath ? mediaObjectUrlCache.get(localPath) ?? null : null,
         pdfPages: cachedPdf?.pages ?? null,
         pdfPageCount: cachedPdf?.pageCount ?? null,
+        providerId,
+        accountUuid,
         error: null as string | null,
       };
       await setModal(previewModal);
@@ -22359,7 +22407,30 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const isPdf =
         (mimeType || "").toLowerCase().includes("pdf") ||
         name.toLowerCase().endsWith(".pdf");
+      // HTML 网页文件：点预览直接跳系统浏览器（拉全文写临时文件打开），不弹预览卡片
+      const looksHtml =
+        (mimeType || "").toLowerCase().includes("html") ||
+        /^\s*<(!doctype|html)[\s>]/i.test(textPreview || "");
+      if (looksHtml && url) {
+        if (!isSafeExternalHttpUrl(url)) {
+          showInlineNotice(t("该文件没有可用链接，请先保存后手动打开。"));
+          return;
+        }
+        try {
+          await invoke("open_media_html_in_browser", {
+            url,
+            providerId: btn.dataset.mediaProvider || null,
+            accountUuid: btn.dataset.mediaAccount || null,
+          });
+          showInlineNotice(t("已在系统浏览器中打开"));
+        } catch (err) {
+          showInlineNotice(String(err));
+        }
+        return;
+      }
       const cachedPdf = localPath ? pdfPreviewPagesCache.get(localPath) : url ? pdfPreviewPagesCache.get(url) : undefined;
+      const providerId = btn.dataset.mediaSaveProvider || null;
+      const accountUuid = btn.dataset.mediaSaveAccount || null;
       const previewModal = {
         kind: "media-preview" as const,
         mediaKind,
@@ -22374,6 +22445,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         loadedBlobUrl: localPath ? mediaObjectUrlCache.get(localPath) ?? null : null,
         pdfPages: cachedPdf?.pages ?? null,
         pdfPageCount: cachedPdf?.pageCount ?? null,
+        providerId,
+        accountUuid,
         error: null as string | null,
       };
       await setModal(previewModal);

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fetch-media-text-content"
+description = "Enables the fetch_media_text_content command without any pre-configured scope."
+commands.allow = ["fetch_media_text_content"]
+
+[[permission]]
+identifier = "deny-fetch-media-text-content"
+description = "Denies the fetch_media_text_content command without any pre-configured scope."
+commands.deny = ["fetch_media_text_content"]

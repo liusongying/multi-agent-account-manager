@@ -470,6 +470,21 @@ pub async fn fetch_text(
     .map_err(|e| e.to_string())
 }
 
+/// iOS：用全屏原生 WKWebView 展示 HTML 附件全文（独立渲染，无主窗口 CSP 限制）
+#[cfg(target_os = "ios")]
+pub async fn preview_html_file(app: &AppHandle, html: &str, title: &str) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "previewHtmlFile",
+      serde_json::json!({ "html": html, "title": title }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(mobile)]
 pub async fn http_request(
   app: &AppHandle,

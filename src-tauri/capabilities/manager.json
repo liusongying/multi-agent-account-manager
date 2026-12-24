@@ -109,6 +109,8 @@
     "allow-load-chat-history",
     "allow-save-cached-media-to-downloads",
     "allow-save-media-url-to-downloads",
+    "allow-fetch-media-text-content",
+    "allow-open-media-html-in-browser",
     "allow-stage-dropped-attachment-chunk",
     "allow-apply-studio-workflow-from-chat",
     "allow-sync-group-message-reply",

@@ -3075,6 +3075,244 @@ async fn save_media_url_to_downloads(
     .await
 }
 
+#[tauri::command]
+async fn fetch_media_text_content(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  url: String,
+  provider_id: Option<String>,
+  account_uuid: Option<String>,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以预览附件".to_string());
+  }
+  mgr
+    .fetch_media_text_content(&app, url, provider_id, account_uuid)
+    .await
+}
+
+/// 把快照 HTML 里的外链 stylesheet 下载后内联为 <style>（WKWebView file:// 页面
+/// 会拦截跨源 stylesheet，内联才能让样式生效）；CSS 内绝对路径资源改写为原站地址
+async fn inline_snapshot_stylesheets(html: String, src_url: &str) -> String {
+  use std::time::Duration;
+  let base_origin = tauri::Url::parse(src_url)
+    .map(|u| u.origin().ascii_serialization())
+    .unwrap_or_default();
+  let resolve_url = |raw: &str| -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+      return None;
+    }
+    if raw.starts_with("//") {
+      return Some(format!("https:{raw}"));
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+      return Some(raw.to_string());
+    }
+    if let Some(path) = raw.strip_prefix('/') {
+      return Some(format!("{base_origin}/{path}"));
+    }
+    None
+  };
+
+  // 基于 html 的静态副本收集 stylesheet 标签位置（最多 6 个）
+  let lower = html.to_ascii_lowercase();
+  let mut targets: Vec<(usize, usize, String)> = Vec::new();
+  let mut search = 0usize;
+  while targets.len() < 6 {
+    let Some(rel) = lower[search..].find("<link") else {
+      break;
+    };
+    let tag_start = search + rel;
+    let Some(gt_rel) = lower[tag_start..].find('>') else {
+      break;
+    };
+    let tag_end = tag_start + gt_rel;
+    search = tag_end + 1;
+    let tag = &lower[tag_start..=tag_end];
+    if !tag.contains("stylesheet") {
+      continue;
+    }
+    let Some(h_rel) = tag.find("href=\"") else {
+      continue;
+    };
+    let href_start = tag_start + h_rel + "href=\"".len();
+    let Some(h_end_rel) = lower[href_start..].find('"') else {
+      continue;
+    };
+    let href_end = href_start + h_end_rel;
+    let raw_href = &html[href_start..href_end];
+    let Some(css_url) = resolve_url(raw_href) else {
+      continue;
+    };
+    targets.push((tag_start, tag_end, css_url));
+  }
+
+  let Ok(client) = reqwest::Client::builder()
+    .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15")
+    .timeout(Duration::from_secs(8))
+    .build()
+  else {
+    return html;
+  };
+
+  let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+  for (tag_start, tag_end, css_url) in targets {
+    let Ok(resp) = client.get(&css_url).send().await else {
+      continue;
+    };
+    if !resp.status().is_success() {
+      continue;
+    }
+    let Ok(bytes) = resp.bytes().await else {
+      continue;
+    };
+    if bytes.len() > 2 * 1024 * 1024 {
+      continue;
+    }
+    let Ok(css) = String::from_utf8(bytes.to_vec()) else {
+      continue;
+    };
+    // CSS 内绝对路径资源（背景图等）改写为原站地址；相对路径不做处理（不影响排版）
+    let origin = tauri::Url::parse(&css_url)
+      .map(|u| u.origin().ascii_serialization())
+      .unwrap_or_default();
+    let css = css.replace("url(/", &format!("url({origin}/"));
+    replacements.push((
+      tag_start,
+      tag_end,
+      format!("<style>{}</style>", css),
+    ));
+  }
+
+  // 从后往前替换，避免偏移失效
+  let mut out = html;
+  for (tag_start, tag_end, style) in replacements.into_iter().rev() {
+    out = format!("{}{}{}", &out[..tag_start], style, &out[tag_end + 1..]);
+  }
+  out
+}
+
+#[tauri::command]
+async fn open_media_html_in_browser(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  url: String,
+  provider_id: Option<String>,
+  account_uuid: Option<String>,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以预览附件".to_string());
+  }
+  let src_url = url.clone();
+  let html = mgr
+    .fetch_media_text_content(&app, url, provider_id, account_uuid)
+    .await?;
+
+  // iOS：拉全文后交给原生层，用全屏 WKWebView（独立渲染，无主窗口 CSP 限制）展示
+  #[cfg(target_os = "ios")]
+  {
+    crate::platform::mobile::preview_html_file(&app, &html, "网页预览").await?;
+    return Ok("ok".to_string());
+  }
+
+  // 桌面：全文写入临时文件，用应用内独立预览窗口打开（独立原生 webview，
+  // 不受主窗口 CSP 限制，网页脚本/样式/图片完整渲染）
+  #[cfg(not(target_os = "ios"))]
+  {
+    use std::time::Duration;
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+    // 注入 <base href="原站">：快照 HTML 里的相对路径 CSS/图片需要按原站解析，
+    // 否则本地文件打开后丢失全部样式。快照可能自带无 href 的 <base target="_blank">
+    // 标签，这种情况在其内部补 href 而不是跳过。
+    let html = {
+      let origin = tauri::Url::parse(&src_url)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+      let base_href = format!("{origin}/");
+      let lower = html.to_ascii_lowercase();
+      if let Some(start) = lower.find("<base") {
+        let tag_end = start + lower[start..].find('>').unwrap_or(4);
+        let tag_lower = &lower[start..=tag_end];
+        if tag_lower.contains("href=") {
+          html
+        } else {
+          let insert_at = start + "<base".len();
+          format!(
+            "{} href=\"{}\"{}",
+            &html[..insert_at],
+            base_href,
+            &html[insert_at..]
+          )
+        }
+      } else {
+        let base_tag = format!(r#"<base href="{base_href}">"#);
+        match lower.find("<head>") {
+          Some(pos) => {
+            let insert_at = pos + "<head>".len();
+            format!(
+              "{}{}{}",
+              &html[..insert_at],
+              base_tag,
+              &html[insert_at..]
+            )
+          }
+          None => format!("{}{}", base_tag, html),
+        }
+      }
+    };
+    // 禁用外部脚本（如财新 redirect.js 会把预览页跳回官网）：仅移除带 src 的
+    // <script> 标签的加载能力（src → data-src），CSS/图片/内联脚本不受影响
+    let html = {
+      let mut out = html;
+      let mut cursor = 0usize;
+      loop {
+        let Some(rel) = out[cursor..].to_lowercase().find("<script") else {
+          break;
+        };
+        let tag_start = cursor + rel;
+        let Some(gt_rel) = out[tag_start..].find('>') else {
+          break;
+        };
+        let tag_end = tag_start + gt_rel;
+        let seg = out[tag_start..tag_end].to_lowercase();
+        if let Some(src_rel) = seg.find(" src=") {
+          let src_at = tag_start + src_rel + 1;
+          out = format!("{}data-{}", &out[..src_at], &out[src_at..]);
+          cursor = tag_end + "data-".len() + 1;
+        } else {
+          cursor = tag_end + 1;
+        }
+      }
+      out
+    };
+    // 把 <link rel=stylesheet> 外链 CSS 下载后内联为 <style>：
+    // WKWebView 的 file:// 页面 img 可以跨源加载，但跨源 stylesheet 会被拦，
+    // 内联后样式完全本地生效。CSS 内部的相对资源地址改写为原站绝对地址。
+    let html = inline_snapshot_stylesheets(html, &src_url).await;
+
+    let dir = app
+      .path()
+      .app_cache_dir()
+      .map_err(|err| err.to_string())?
+      .join("html_preview");
+    std::fs::create_dir_all(&dir).map_err(|err| format!("无法创建预览目录: {err}"))?;
+    let path = dir.join(format!("{}.html", uuid::Uuid::new_v4()));
+    std::fs::write(&path, html.as_bytes()).map_err(|err| format!("写入预览文件失败: {err}"))?;
+    let file_url = tauri::Url::from_file_path(&path)
+      .map_err(|_| "无效的预览文件路径".to_string())?;
+    let label = format!("html-preview-{}", uuid::Uuid::new_v4());
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(file_url))
+      .title("网页预览")
+      .inner_size(880.0, 700.0)
+      .build()
+      .map_err(|err| format!("打开预览窗口失败: {err}"))?;
+    Ok(path.to_string_lossy().into_owned())
+  }
+}
+
 #[cfg(desktop)]
 const DEFAULT_DESKTOP_WINDOW_WIDTH: f64 = 1360.0;
 #[cfg(desktop)]
@@ -4491,6 +4729,8 @@ pub fn run() {
       load_chat_history,
       save_cached_media_to_downloads,
       save_media_url_to_downloads,
+      fetch_media_text_content,
+      open_media_html_in_browser,
       stage_dropped_attachment_chunk,
       apply_studio_workflow_from_chat,
       sync_group_message_reply,

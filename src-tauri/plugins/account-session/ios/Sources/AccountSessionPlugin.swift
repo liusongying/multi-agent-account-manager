@@ -1520,6 +1520,37 @@ public class AccountSessionPlugin: Plugin {
     }
   }
 
+  /// 全屏网页预览：HTML 附件用独立 WKWebView 渲染（无主窗口 CSP 限制，脚本/样式完整生效）
+  @objc public func previewHtmlFile(_ invoke: Invoke) {
+    struct PreviewHtmlArgs: Decodable {
+      let html: String
+      let title: String?
+    }
+    do {
+      let args = try invoke.parseArgs(PreviewHtmlArgs.self)
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self,
+              let presenter = self.resolvePresenterViewController(),
+              presenter.presentedViewController == nil,
+              !presenter.isBeingDismissed,
+              !presenter.isBeingPresented else {
+          invoke.reject(AccountSessionLanguage.text("无法打开预览界面", "Could not open the preview"))
+          return
+        }
+        let vc = HtmlPreviewViewController(
+          html: args.html,
+          title: args.title ?? AccountSessionLanguage.text("网页预览", "HTML Preview")
+        )
+        let nav = UINavigationController(rootViewController: vc)
+        nav.modalPresentationStyle = .fullScreen
+        presenter.present(nav, animated: true)
+        invoke.resolve(["status": "ok"])
+      }
+    } catch {
+      invoke.reject(AccountSessionLanguage.text("解析预览参数失败", "Invalid preview arguments"))
+    }
+  }
+
   private func resolvePresenterViewController() -> UIViewController? {
     var topVC: UIViewController? = manager.viewController
     if topVC == nil {
@@ -1547,6 +1578,56 @@ public class AccountSessionPlugin: Plugin {
       }
     }
     return fallback
+  }
+}
+
+/// HTML 附件的全屏网页预览视图：独立 WKWebView 渲染，关闭按钮返回聊天
+final class HtmlPreviewViewController: UIViewController {
+  private let htmlContent: String
+  private let pageTitle: String
+
+  init(html: String, title: String) {
+    self.htmlContent = html
+    self.pageTitle = title
+    super.init(nibName: nil, bundle: nil)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) is not supported")
+  }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = .systemBackground
+    title = pageTitle
+    navigationItem.leftBarButtonItem = UIBarButtonItem(
+      title: AccountSessionLanguage.text("关闭", "Close"),
+      style: .plain,
+      target: self,
+      action: #selector(closeTapped)
+    )
+
+    let config = WKWebViewConfiguration()
+    let prefs = WKPreferences()
+    prefs.javaScriptEnabled = true
+    config.preferences = prefs
+    let webView = WKWebView(frame: .zero, configuration: config)
+    webView.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(webView)
+
+    NSLayoutConstraint.activate([
+      webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+      webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+    ])
+
+    webView.loadHTMLString(htmlContent, baseURL: nil)
+  }
+
+  @objc private func closeTapped() {
+    dismiss(animated: true)
   }
 }
 
