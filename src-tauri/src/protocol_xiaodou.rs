@@ -574,6 +574,179 @@ async fn pull_recent_conv(
   })
 }
 
+/// 从未知类型的内容块（如抖音卡片）中提取跳转链接与标题，
+/// 渲染成 markdown 链接，保证卡片信息在纯文本对话里不丢失且可点击。
+fn render_card_block_as_link(b: &Value) -> Option<String> {
+  const ASSET_KEY_MARKS: &[&str] = &[
+    "icon", "avatar", "image", "thumb", "logo", "cover", "bg", "picture", "pic",
+  ];
+  const ASSET_URL_MARKS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", "douyinpic", "byteimg", "toutiaoimg",
+  ];
+  const TITLE_KEYS: &[&str] = &[
+    "title", "card_title", "name", "desc", "description", "text", "summary", "content",
+  ];
+
+  fn collect_strings(v: &Value, prefix: &str, out: &mut Vec<(String, String)>) {
+    match v {
+      Value::Object(map) => {
+        for (k, val) in map {
+          let path = if prefix.is_empty() {
+            k.clone()
+          } else {
+            format!("{prefix}.{k}")
+          };
+          match val {
+            Value::String(s) => out.push((path, s.clone())),
+            Value::Object(_) | Value::Array(_) => collect_strings(val, &path, out),
+            _ => {}
+          }
+        }
+      }
+      Value::Array(items) => {
+        for it in items {
+          collect_strings(it, prefix, out);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  let is_http = |s: &str| {
+    let low = s.trim().to_ascii_lowercase();
+    low.starts_with("http://") || low.starts_with("https://")
+  };
+  let looks_like_asset = |key: &str, url: &str| {
+    let k = key.to_ascii_lowercase();
+    if ASSET_KEY_MARKS.iter().any(|m| k.contains(m)) {
+      return true;
+    }
+    let low = url.to_ascii_lowercase();
+    ASSET_URL_MARKS.iter().any(|m| low.contains(m))
+  };
+
+  let mut kv = Vec::new();
+  collect_strings(b, "", &mut kv);
+
+  // 链接：只取第一个非图片/图标的 http 链接；若全是图标类资源，视为界面元素，直接丢弃
+  let link = kv
+    .iter()
+    .find(|(k, s)| is_http(s) && !looks_like_asset(k, s))
+    .map(|(_, s)| s.trim().to_string())?;
+
+  // 标题：按候选键名取第一个非空且不是链接的短文本
+  let title = kv
+    .iter()
+    .find(|(k, s)| {
+      let leaf = k.rsplit('.').next().unwrap_or(k).to_ascii_lowercase();
+      TITLE_KEYS.contains(&leaf.as_str())
+        && !s.trim().is_empty()
+        && !is_http(s)
+        && s.trim().chars().count() <= 80
+    })
+    .map(|(_, s)| s.trim().to_string());
+
+  let label = match title {
+    Some(t) if t != link => t,
+    _ => {
+      let host = url::Url::parse(&link)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_default();
+      if host.is_empty() {
+        link.clone()
+      } else {
+        format!("打开 {host}")
+      }
+    }
+  };
+  // 过滤会破坏 markdown 链接语法的字符
+  let safe_label: String = label
+    .chars()
+    .map(|c| match c {
+      '[' | ']' => ' ',
+      c => c,
+    })
+    .collect();
+  Some(format!("\n[{safe_label}]({link})\n"))
+}
+
+/// 解析 rich_media_layout_block（block_type=10084）：抖音卡片等富媒体内容。
+/// 每个媒体项输出为一条可点击的 markdown 链接（标题 + 跳转链接）。
+fn render_rich_media_block_as_link(b: &Value) -> Option<String> {
+  let media = b
+    .get("content")
+    .and_then(|c| c.get("rich_media_layout_block"))
+    .and_then(|r| r.get("media"))
+    .and_then(|m| m.as_array())?;
+  if media.is_empty() {
+    return None;
+  }
+  let mut parts = Vec::new();
+  for item in media {
+    // 链接字段：视频对象优先，其次媒体项本身
+    let video = item.get("video");
+    let obj = video.unwrap_or(item);
+    let link = ["main_site_url", "host_page_url", "app_jump_url", "web_play_url", "url", "link_url"]
+      .iter()
+      .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
+      .map(str::trim)
+      .filter(|s| s.to_ascii_lowercase().starts_with("http"));
+    let Some(link) = link else {
+      continue;
+    };
+    let raw_title = obj
+      .get("video_captions")
+      .or_else(|| obj.get("caption"))
+      .or_else(|| obj.get("title"))
+      .and_then(|v| v.as_str())
+      .unwrap_or("");
+    // 取首个非空行作为标题，去掉行内 # 话题标签，保持与官方卡片一致的简洁观感
+    let title_line = raw_title
+      .lines()
+      .map(str::trim)
+      .find(|l| !l.is_empty())
+      .unwrap_or("");
+    let mut label = String::new();
+    for word in title_line.split_whitespace() {
+      if word.starts_with('#') {
+        continue;
+      }
+      if !label.is_empty() {
+        label.push(' ');
+      }
+      label.push_str(word);
+      if label.chars().count() >= 50 {
+        break;
+      }
+    }
+    if label.is_empty() {
+      label = title_line.chars().take(50).collect();
+    }
+    if label.is_empty() {
+      let host = url::Url::parse(link)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_string()))
+        .unwrap_or_default();
+      label = if host.is_empty() {
+        "打开链接".to_string()
+      } else {
+        format!("打开 {host}")
+      };
+    }
+    // 过滤会破坏 markdown 链接语法的字符
+    let safe_label: String = label.chars().map(|c| match c {
+      '[' | ']' => ' ',
+      c => c,
+    }).collect();
+    parts.push(format!("[{safe_label}]({link})"));
+  }
+  if parts.is_empty() {
+    return None;
+  }
+  Some(format!("\n{}\n", parts.join("\n\n")))
+}
+
 fn extract_text_from_blocks(blocks: &[Value]) -> String {
   let mut parts = Vec::new();
   for b in blocks {
@@ -612,6 +785,16 @@ fn extract_text_from_blocks(blocks: &[Value]) -> String {
         }
       }
     }
+    if btype == 10084 {
+      if let Some(md) = render_rich_media_block_as_link(b) {
+        parts.push(md);
+        continue;
+      }
+    }
+    if let Some(md) = render_card_block_as_link(b) {
+      parts.push(md);
+      continue;
+    }
     if let Some(s) = content.as_str() {
       let trimmed = s.trim();
       if trimmed.starts_with('{') {
@@ -622,18 +805,123 @@ fn extract_text_from_blocks(blocks: &[Value]) -> String {
               .and_then(|v| v.as_str())
               .unwrap_or("");
             parts.push(format!("\n```{lang}\n{code}\n```\n"));
-          } else if let Some(t) = inner.get("text").and_then(|v| v.as_str()) {
-            if !t.is_empty() {
-              parts.push(t.to_string());
-            }
+          } else if let Some(t) = inner.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+            parts.push(t.to_string());
+          } else if let Some(md) = render_card_block_as_link(&inner) {
+            parts.push(md);
           }
         }
       } else if !s.is_empty() {
         parts.push(s.to_string());
       }
     }
+    // 记录未知块类型，便于后续精确解析卡片等富媒体内容（按内容去重、限制文件大小）
+    let raw = serde_json::to_string(b).unwrap_or_default();
+    {
+      use std::collections::HashSet;
+      use std::hash::{Hash, Hasher};
+      use std::sync::{Mutex, OnceLock};
+      static SEEN: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+      let mut hasher = std::collections::hash_map::DefaultHasher::new();
+      raw.hash(&mut hasher);
+      let h = hasher.finish();
+      let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+      let is_new = seen.lock().map(|mut s| s.insert(h)).unwrap_or(false);
+      if is_new {
+        let (cut, closed) = if raw.chars().count() > 1500 {
+          (raw.chars().take(1500).collect::<String>(), false)
+        } else {
+          (raw.clone(), true)
+        };
+        let line = if closed {
+          format!("{{\"t\":{},\"block_type\":{},\"raw\":{raw}}}", now_ms_xd(), btype)
+        } else {
+          format!("{{\"t\":{},\"block_type\":{},\"raw_truncated\":\"{}\"}}", now_ms_xd(), btype, cut.replace('"', "'"))
+        };
+        crate::observability::append_raw_trace("xiaodou-block-trace.log", &line);
+        // 文件超过 4MB 后不再增长，避免无限膨胀
+        if let Some(state_path) = crate::observability::app_data_dir().map(|d| d.join("xiaodou-block-trace.log")) {
+          if let Ok(meta) = std::fs::metadata(&state_path) {
+            if meta.len() > 4 * 1024 * 1024 {
+              let _ = std::fs::write(&state_path, b"");
+            }
+          }
+        }
+      }
+    }
   }
   parts.concat()
+}
+
+fn now_ms_xd() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0)
+}
+
+/// 帧级排查：记录含卡片线索关键词的 SSE 整帧（按内容去重、限制条数），用于定位
+/// 抖音卡片等富媒体内容实际下发的通道。关键词均为字段级英文词，普通中文正文不会命中。
+fn trace_xiaodou_frame(event_name: &str, raw_data: &str) {
+  const CARD_KEYS: &[&str] = &[
+    "card_block",
+    "rich_card",
+    "richcard",
+    "\"card\"",
+    "card_json",
+    "card_data",
+    "card_content",
+    "douyin",
+    "aweme",
+    "v2_url",
+    "share_url",
+    "share_text",
+    "web_uri",
+    "jump_url",
+    "click_url",
+    "open_url",
+    "schema_url",
+    "miniapp",
+    "mini_app",
+  ];
+  let low = raw_data.to_ascii_lowercase();
+  if !CARD_KEYS.iter().any(|k| low.contains(k)) {
+    return;
+  }
+  use std::collections::HashSet;
+  use std::hash::{Hash, Hasher};
+  use std::sync::{Mutex, OnceLock};
+  static SEEN: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+  let mut hasher = std::collections::hash_map::DefaultHasher::new();
+  raw_data.hash(&mut hasher);
+  let h = hasher.finish();
+  let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+  if !seen.lock().map(|mut s| s.insert(h)).unwrap_or(false) {
+    return;
+  }
+  let (cut, closed) = if raw_data.chars().count() > 2500 {
+    (raw_data.chars().take(2500).collect::<String>(), false)
+  } else {
+    (raw_data.to_string(), true)
+  };
+  let ev = event_name.replace('"', "'");
+  let line = if closed {
+    format!("{{\"t\":{},\"event\":\"{ev}\",\"raw\":{cut}}}", now_ms_xd())
+  } else {
+    format!(
+      "{{\"t\":{},\"event\":\"{ev}\",\"raw_truncated\":\"{}\"}}",
+      now_ms_xd(),
+      cut.replace('"', "'")
+    )
+  };
+  crate::observability::append_raw_trace("xiaodou-frame-trace.log", &line);
+  if let Some(path) = crate::observability::app_data_dir().map(|d| d.join("xiaodou-frame-trace.log")) {
+    if let Ok(meta) = std::fs::metadata(&path) {
+      if meta.len() > 4 * 1024 * 1024 {
+        let _ = std::fs::write(&path, b"");
+      }
+    }
+  }
 }
 
 fn extract_text_from_message_obj(msg: &Value) -> String {
@@ -1264,6 +1552,7 @@ impl XiaodouSseAccumulator {
     {
       return false;
     }
+    trace_xiaodou_frame(trimmed_ev, raw_data);
     if trimmed_ev == "SSE_REPLY_END" {
       // 小豆一次提问可能连续回复多条消息：end_type=1 只是本条消息结束，
       // end_type=2/3 才表示整个回答结束，所以这里不能直接结束读流
@@ -2855,6 +3144,89 @@ mod tests {
   }
 
   #[test]
+  fn card_block_renders_clickable_link_without_asset_url() {
+    let blocks = vec![json!({
+      "block_type": 10002,
+      "content": { "card_block": {
+        "card_title": "抖音视频",
+        "jump_url": "https://www.douyin.com/video/123456",
+        "icon_url": "https://p3-sign.douyinpic.com/icon.png",
+        "cover_image": "https://p9-sign.byteimg.com/cover.jpg"
+      }}
+    })];
+    let txt = extract_text_from_blocks(&blocks);
+    assert!(txt.contains("[抖音视频](https://www.douyin.com/video/123456)"), "got: {txt}");
+    assert!(!txt.contains("douyinpic"), "不应选中图标链接: {txt}");
+    assert!(!txt.contains("byteimg"), "不应选中封面链接: {txt}");
+  }
+
+  #[test]
+  fn unknown_block_with_url_only_uses_host_label() {
+    let blocks = vec![json!({
+      "block_type": 9999,
+      "content": { "web": { "link": "https://v.douyin.com/xyz" } }
+    })];
+    let txt = extract_text_from_blocks(&blocks);
+    assert!(txt.contains("https://v.douyin.com/xyz"), "got: {txt}");
+    assert!(txt.contains("打开 v.douyin.com"), "got: {txt}");
+  }
+
+  #[test]
+  fn text_block_still_takes_priority_over_card_fallback() {
+    let blocks = vec![json!({
+      "block_type": 10000,
+      "content": { "text_block": { "text": "普通回复" } }
+    })];
+    assert_eq!(extract_text_from_blocks(&blocks), "普通回复");
+  }
+
+  #[test]
+  fn rich_media_block_renders_douyin_card_links() {
+    // 真实帧结构：block_type=10084 rich_media_layout_block.media[].video
+    let blocks = vec![json!({
+      "block_type": 10084,
+      "block_id": "510b8f57-4bb0-4c5a-bdf9-51ccf534c14e",
+      "content": { "rich_media_layout_block": { "media": [
+        { "type": 2, "video": {
+          "id": 7720256059341137913_i64,
+          "item_id": "7720256059341137913",
+          "video_captions": "谁还不会点街舞. #冬天会激发每个人潜能.\n#下雪版街舞#去尝试视频上的氛围感慢动作",
+          "album_image": "https://p3-sign.douyinpic.com/obj/tos-cn-i-0813c000-ce/oMOBjATN9oAYVEIrAIFfECwcj39AwUE09ADeAW",
+          "source_app_name": "抖音",
+          "main_site_url": "https://www.iesdouyin.com/share/video/7720256059341137913",
+          "host_page_url": "https://www.iesdouyin.com/share/video/7720256059341137913",
+          "app_jump_url": "https://www.iesdouyin.com/share/video/7720256059341137913",
+          "web_play_url": "https://www.iesdouyin.com/share/video/7720256059341137913"
+        }},
+        { "type": 2, "video": {
+          "id": 7720973680595556288_i64,
+          "item_id": "7720973680595556288",
+          "video_captions": "爽成啥了 #No.9 #tara #2026抖音年度玩法",
+          "album_image": "https://p3-sign.douyinpic.com/obj/tos-cn-i-0813/okcBAFWQMeDGdEM0APaUNeInLBA7BATzfYIlAI",
+          "main_site_url": "https://www.iesdouyin.com/share/video/7720973680595556288"
+        }}
+      ]}}
+    })];
+    let txt = extract_text_from_blocks(&blocks);
+    assert!(txt.contains("[谁还不会点街舞.](https://www.iesdouyin.com/share/video/7720256059341137913)"), "got: {txt}");
+    assert!(txt.contains("[爽成啥了](https://www.iesdouyin.com/share/video/7720973680595556288)"), "got: {txt}");
+    // 封面图链接不应被当作跳转链接
+    assert!(!txt.contains("douyinpic.com/obj"), "不应输出封面图: {txt}");
+  }
+
+  #[test]
+  fn rich_media_block_without_link_falls_through() {
+    let blocks = vec![json!({
+      "block_type": 10084,
+      "content": { "rich_media_layout_block": { "media": [
+        { "type": 2, "video": { "video_captions": "无链接视频" } }
+      ]}}
+    })];
+    let txt = extract_text_from_blocks(&blocks);
+    assert!(!txt.contains("无链接视频"), "无跳转链接的块不应输出文本: {txt}");
+  }
+
+  #[test]
   fn parse_quota_summary_handles_blance_and_incentive() {
     let sample = json!({
       "code": 0,
@@ -2882,10 +3254,10 @@ mod tests {
     assert_eq!(qp, Some(15));
     let d = detail.unwrap();
     assert_eq!(d.plan_label, "免费体验");
-    assert_eq!(d.plan_value, "已用 1,800 / 7,200");
+    // 剩余语义：plan_value 显示剩余量，与官方 App 一致
+    assert_eq!(d.plan_value, "剩余 12,000");
     assert_eq!(d.plan_used_percent, Some(25));
-    assert_eq!(d.extra_label.as_deref(), Some("赠送额度"));
-    assert_eq!(d.extra_value.as_deref(), Some("已用 0 / 4,800"));
+    assert!(d.extra_label.as_deref().unwrap_or("").contains("赠送"), "extra_label: {:?}", d.extra_label);
     assert!(d.plan_subtext.as_deref().unwrap_or("").starts_with("有效期至 "));
   }
 

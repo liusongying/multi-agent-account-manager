@@ -59,6 +59,22 @@ fn now_ms() -> u64 {
     .unwrap_or(0)
 }
 
+/// 追加一行原始调试日志到应用数据目录（用于协议字段排查，无状态不参与遥测）
+pub fn append_raw_trace(file_name: &str, line: &str) {
+  let Some(state) = STATE.get() else {
+    return;
+  };
+  let path = state.app_data_dir.join(file_name);
+  if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+    let _ = writeln!(f, "{line}");
+  }
+}
+
+/// 应用数据目录（用于原始调试日志读取等辅助场景）
+pub fn app_data_dir() -> Option<PathBuf> {
+  STATE.get().map(|s| s.app_data_dir.clone())
+}
+
 fn civil_from_days(z_in: i64) -> (i64, u32, u32) {
   let z = z_in + 719_468;
   let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

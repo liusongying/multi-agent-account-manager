@@ -17954,12 +17954,16 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
     }
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: string[] = [];
+      // 保留原始编号：编号行被普通文本（如链接行）隔断时会拆成多个单项列表，
+      // 用 start 让每项仍显示其在原文中的编号，而不是都从 1 开始
+      const firstNum = /^\s*(\d+)\.\s+/.exec(line);
+      const startNum = firstNum ? Number.parseInt(firstNum[1], 10) || 1 : 1;
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
         items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
         i++;
       }
       out.push(
-        `<ol class="md-list">${items
+        `<ol class="md-list" start="${startNum}">${items
           .map((it) => `<li>${renderInlineMarkdown(it, memberAliases)}</li>`)
           .join("")}</ol>`
       );
