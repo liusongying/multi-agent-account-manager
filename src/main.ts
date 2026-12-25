@@ -464,13 +464,16 @@ interface SameIpRiskInfo {
 }
 
 function classifySameIpRiskLevel(count: number): SameIpRiskLevel {
-  if (count >= 8) return "critical";
-  if (count >= 5) return "high";
-  if (count >= 3) return "warn";
+  if (count >= 10) return "critical";
+  if (count >= 7) return "high";
+  if (count >= 4) return "warn";
   return "none";
 }
 
 function computeSameIpRiskMap(snapshot: ManagerSnapshot): Map<string, SameIpRiskInfo> {
+  if (snapshot.settings.sharedIpWarningEnabled === false) {
+    return new Map();
+  }
   const poolMap = new Map((snapshot.proxyPools ?? []).map((p) => [p.id, p]));
   const groups = new Map<
     string,
@@ -796,6 +799,7 @@ type ModalMode =
       globalShortcut: string;
       autoApprove: boolean;
       isolateSameProxyKeepAlive: boolean;
+      sharedIpWarningEnabled: boolean;
       maxWarmDesktopViews: number;
       idleReclaimMins: number;
       silentSyncIntervalMins: number;
@@ -1341,12 +1345,29 @@ async function rebuildAttachmentsFromMessageMedia(
   return out;
 }
 
+let mediaHydrateActive = 0;
+const mediaHydrateQueue: Array<{ el: HTMLElement; cacheFile: string }> = [];
+let mediaHydrateObserver: IntersectionObserver | null = null;
+
+function isMobileRuntimeHint(): boolean {
+  return Boolean(snapshot && isMobilePlatform(snapshot.platform));
+}
+
+function getMaxCachedMediaUrls(): number {
+  return isMobileRuntimeHint() ? 16 : 60;
+}
+
+function getMaxConcurrentMediaHydrates(): number {
+  return isMobileRuntimeHint() ? 2 : 4;
+}
+
 function setMediaObjectUrlCached(cacheFile: string, blobUrl: string): void {
+  const maxEntries = getMaxCachedMediaUrls();
   if (mediaObjectUrlCache.has(cacheFile)) {
     mediaObjectUrlCache.delete(cacheFile);
   }
   mediaObjectUrlCache.set(cacheFile, blobUrl);
-  if (mediaObjectUrlCache.size <= 60) return;
+  if (mediaObjectUrlCache.size <= maxEntries) return;
 
   const activeCacheFiles = new Set<string>();
   document.querySelectorAll<HTMLElement>("[data-cache-file]").forEach((el) => {
@@ -1357,7 +1378,7 @@ function setMediaObjectUrlCached(cacheFile: string, blobUrl: string): void {
     activeCacheFiles.add(modal.localPath);
   }
   for (const [k, url] of mediaObjectUrlCache) {
-    if (mediaObjectUrlCache.size <= 60) break;
+    if (mediaObjectUrlCache.size <= maxEntries) break;
     if (k === cacheFile || activeCacheFiles.has(k)) continue;
     mediaObjectUrlCache.delete(k);
     URL.revokeObjectURL(url);
@@ -1406,7 +1427,74 @@ async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
   return blobUrl;
 }
 
+function pumpMediaHydrateQueue(): void {
+  const limit = getMaxConcurrentMediaHydrates();
+  while (mediaHydrateActive < limit && mediaHydrateQueue.length > 0) {
+    const task = mediaHydrateQueue.shift()!;
+    const { el, cacheFile } = task;
+    if (
+      !el.isConnected ||
+      !(
+        el instanceof HTMLImageElement ||
+        el instanceof HTMLVideoElement ||
+        el instanceof HTMLAudioElement
+      ) ||
+      el.getAttribute("src")
+    ) {
+      delete el.dataset.cacheLoading;
+      continue;
+    }
+    const readyUrl = mediaObjectUrlCache.get(cacheFile);
+    if (readyUrl) {
+      el.src = readyUrl;
+      delete el.dataset.cacheLoading;
+      continue;
+    }
+    mediaHydrateActive += 1;
+    void getOrCreateMediaBlobUrl(cacheFile)
+      .then((blobUrl) => {
+        if (el.isConnected) {
+          el.src = blobUrl;
+        }
+      })
+      .catch((err) => {
+        console.warn("[media-cache] hydrate failed:", cacheFile, err);
+      })
+      .finally(() => {
+        mediaHydrateActive = Math.max(0, mediaHydrateActive - 1);
+        if (el.isConnected) {
+          delete el.dataset.cacheLoading;
+        }
+        pumpMediaHydrateQueue();
+      });
+  }
+}
+
+function enqueueMediaHydrate(el: HTMLElement, cacheFile: string): void {
+  if (el.dataset.cacheLoading === "1") return;
+  el.dataset.cacheLoading = "1";
+  mediaHydrateQueue.push({ el, cacheFile });
+  pumpMediaHydrateQueue();
+}
+
 function hydrateCachedMediaElements(): void {
+  const useObserver = isMobileRuntimeHint() && typeof IntersectionObserver !== "undefined";
+  if (useObserver && !mediaHydrateObserver) {
+    mediaHydrateObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const target = entry.target as HTMLElement;
+          mediaHydrateObserver?.unobserve(target);
+          const cf = target.dataset.cacheFile;
+          if (cf && target.isConnected) {
+            enqueueMediaHydrate(target, cf);
+          }
+        }
+      },
+      { rootMargin: "240px" }
+    );
+  }
   document.querySelectorAll<HTMLElement>("[data-cache-file]").forEach((el) => {
     const cacheFile = el.dataset.cacheFile;
     if (!cacheFile) return;
@@ -1422,21 +1510,11 @@ function hydrateCachedMediaElements(): void {
         return;
       }
       if (el.dataset.cacheLoading === "1") return;
-      el.dataset.cacheLoading = "1";
-      void getOrCreateMediaBlobUrl(cacheFile)
-        .then((blobUrl) => {
-          if (el.isConnected) {
-            el.src = blobUrl;
-          }
-        })
-        .catch((err) => {
-          console.warn("[media-cache] hydrate failed:", cacheFile, err);
-        })
-        .finally(() => {
-          if (el.isConnected) {
-            delete el.dataset.cacheLoading;
-          }
-        });
+      if (useObserver && mediaHydrateObserver) {
+        mediaHydrateObserver.observe(el);
+      } else {
+        enqueueMediaHydrate(el, cacheFile);
+      }
     }
   });
 }
@@ -4186,6 +4264,9 @@ const MODAL_INNER_SCROLL_SELECTORS = [
   ".tpl-list",
   ".ext-list",
   ".pool-list",
+  ".pool-sub-list",
+  ".pool-account-list",
+  ".pool-test-list",
   ".dashboard-body",
   ".note-preview-box",
   ".group-knowledge-body",
@@ -12751,6 +12832,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <input id="modal-ai-note-access-checkbox" class="setting-checkbox" type="checkbox" data-ai-note-access-toggle="1" ${state.settings.aiNoteAccessEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
       <div class="modal-hint">${tHtml("开启后，所有单聊与群聊成员可自动新建/追加/读取笔记；改写或删除整篇笔记前仍需你点击确认。")}</div>
+      <label class="setting-row" for="modal-shared-ip-warning-checkbox">
+        <span class="setting-label">${tHtml("同 IP 多号风险告警")}</span>
+        <input id="modal-shared-ip-warning-checkbox" class="setting-checkbox" type="checkbox" ${modal.sharedIpWarningEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+      </label>
+      <div class="modal-hint">${tHtml("开启后，当同一平台有 4 个及以上账号共用同一出口 IP（4–6 轻度 / 7–9 中度 / 10+ 高度）时，在账号列表显示告警提示；关闭后隐藏告警。")}</div>
       ${!isMobile ? `
       <label class="setting-row" for="modal-isolate-proxy-checkbox">
         <span class="setting-label">${tHtml("同代理仅保活当前账号（防多号同 IP 限流）")}</span>
@@ -12972,13 +13058,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         </div>
       </div>
       ` : ""}
+      ${state.officialServerUrl?.trim() ? `
       <div class="setting-field">
         <label class="setting-row" for="modal-telemetry-enabled-checkbox">
-          <span class="setting-label">${tHtml("匿名使用统计（帮助改进常用功能与稳定性）")}</span>
+          <span class="setting-label">${tHtml("可选使用统计（默认关闭，帮助改进常用功能与稳定性）")}</span>
           <input id="modal-telemetry-enabled-checkbox" class="setting-checkbox" type="checkbox" ${modal.telemetryEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
-        <div class="modal-hint">${tHtml("仅上报功能计数、版本号与平台等匿名指标，不包含账号、Cookie、聊天记录、提示词或代理地址；取消勾选后立即停止统计。")}</div>
+        <div class="modal-hint">${tHtml("默认关闭。开启后仅上报版本号、平台与功能使用计数，使用临时匿名标识且不携带云账号 Token；不包含账号、Cookie、聊天记录、提示词或代理地址，取消勾选后立即停止。")}</div>
       </div>
+      ` : ""}
       <div class="setting-field">
         <div class="setting-field-head">
           <span class="modal-desc">${tHtml("一键收集并上报脱敏日志")}</span>
@@ -12987,7 +13075,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <input id="modal-diag-summary-input" class="modal-input" maxlength="300" placeholder="${tHtml("补充遇到的问题简述（选填，例如：macOS 切号闪退 / 群聊报 TLS 错误）")}" value="${escapeHtml(modal.diagSummary)}" ${saving || modal.diagBusy ? "disabled" : ""} />
         <div class="preset-chips" style="margin-top:8px;">
           <button id="modal-diag-preview-btn" class="btn mini-test-btn" type="button" ${saving || modal.diagBusy ? "disabled" : ""}>${modal.diagBusy ? tHtml("生成中...") : tHtml("预览脱敏日志")}</button>
-          <button id="modal-diag-submit-btn" class="btn primary mini-test-btn" type="button" ${saving || modal.diagBusy ? "disabled" : ""}>${tHtml("一键上报日志")}</button>
+          ${state.officialServerUrl?.trim() ? `<button id="modal-diag-submit-btn" class="btn primary mini-test-btn" type="button" ${saving || modal.diagBusy ? "disabled" : ""}>${tHtml("一键上报日志")}</button>` : ""}
           <button id="modal-diag-export-btn" class="btn mini-test-btn" type="button" ${saving || modal.diagBusy ? "disabled" : ""}>${tHtml("导出本地日志")}</button>
         </div>
         ${modal.diagError ? `<div class="update-error-box" style="margin-top:8px;" role="alert">${escapeHtml(tBackend(modal.diagError))}</div>` : ""}
@@ -15062,10 +15150,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         `
                     }
                   </div>
-                  <label class="pool-bypass-tun-row" style="margin-top:0">
+                  ${state.platform === "ios"
+                    ? `<div class="modal-hint">${tHtml("iOS 沙盒不支持绕过第三方系统 VPN，请在系统代理软件中将叠号设为分流直连。")}</div>`
+                    : `<label class="pool-bypass-tun-row" style="margin-top:0">
                     <input id="relay-bypass-tun-checkbox" type="checkbox" ${ppModal.relayBypassTunDraft ? "checked" : ""} ${relayBusy ? "disabled" : ""} />
                     <span>${tHtml("绕过系统 TUN 直连节点（避免与小火箭/Clash 双层代理）")}</span>
-                  </label>
+                  </label>`}
                   <label class="pool-bypass-tun-row" style="margin-top:0">
                     <input id="relay-enable-ipv6-checkbox" type="checkbox" ${ppModal.relayEnableIpv6Draft ? "checked" : ""} ${relayBusy ? "disabled" : ""} />
                     <span>${tHtml("开启 IPv6 双栈支持（允许节点与 DNS 解析 IPv6）")}</span>
@@ -15179,13 +15269,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     `<button class="preset-chip" data-pool-timezone-preset="${escapeHtml(p.value)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t(p.label))}</button>`
                 ).join("")}
               </div>
-              ${isDesktop ? `<label class="pool-bypass-tun-row">
+              ${isDesktop || state.platform === "android" ? `<label class="pool-bypass-tun-row">
                 <input id="pool-bypass-tun-checkbox" type="checkbox" ${ppModal.bypassTunDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
                 <span>${tHtml("绕过系统 TUN 直连节点（避免与小火箭/Clash 双层代理）")}</span>
-              </label>` : `<label class="pool-bypass-tun-row">
+              </label>` : `<div class="modal-hint">${tHtml("iOS 沙盒不支持绕过第三方系统 VPN，请在系统代理软件中将叠号设为分流直连。")}</div>`}
+              ${!isDesktop ? `<label class="pool-bypass-tun-row">
                 <input id="pool-enable-ipv6-checkbox" type="checkbox" ${ppModal.relayEnableIpv6Draft ? "checked" : ""} ${saving ? "disabled" : ""} />
                 <span>${tHtml("开启 IPv6 双栈支持（允许节点与 DNS 解析 IPv6）")}</span>
-              </label>`}
+              </label>` : ""}
               <label class="pool-bypass-tun-row">
                 <input id="pool-dynamic-rotating-checkbox" type="checkbox" ${ppModal.dynamicRotatingDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
                 <span>${tHtml("动态轮换模式（按请求/连接自动换 IP，适配住宅动态代理；同代理保活不冲突）")}</span>
@@ -15275,7 +15366,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                             ? (nodeAssignCounts.get(selectedNodeId) ?? 0)
                             : 0;
                           const assignedRisk =
-                            !ppModal.dynamicRotatingDraft && checked && selectedNodeId
+                            !ppModal.dynamicRotatingDraft &&
+                            checked &&
+                            selectedNodeId &&
+                            state.settings.sharedIpWarningEnabled !== false
                               ? classifySameIpRiskLevel(assignedCnt)
                               : "none";
                           const nodeSelectHtml =
@@ -15290,7 +15384,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                                   ${draftNodeOptions
                                     .map((opt) => {
                                       const cnt = nodeAssignCounts.get(opt.id) ?? 0;
-                                      const mark = cnt >= 3 ? ` · ${t("{0}号", cnt)}` : cnt > 0 ? ` (${cnt})` : "";
+                                      const mark =
+                                        state.settings.sharedIpWarningEnabled !== false && cnt >= 4
+                                          ? ` · ${t("{0}号", cnt)}`
+                                          : cnt > 0
+                                            ? ` (${cnt})`
+                                            : "";
                                       return `<option value="${escapeHtml(opt.id)}" ${selectedNodeId === opt.id ? "selected" : ""}>${escapeHtml(opt.label + mark)}</option>`;
                                     })
                                     .join("")}
@@ -25875,7 +25974,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       tab: resolvedTab,
       minimizeToTray: state.settings.minimizeToTray,
       preventSleep: Boolean(state.settings.preventSleep),
-      telemetryEnabled: state.settings.telemetryEnabled ?? true,
+      telemetryEnabled: state.settings.telemetryEnabled ?? false,
       diagSummary: "",
       diagPreview: null,
       diagBusy: false,
@@ -25884,6 +25983,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       globalShortcut: state.settings.globalShortcut,
       autoApprove: Boolean(state.settings.autoApprove),
       isolateSameProxyKeepAlive: Boolean(state.settings.isolateSameProxyKeepAlive),
+      sharedIpWarningEnabled: state.settings.sharedIpWarningEnabled ?? true,
       maxWarmDesktopViews: Math.max(
         2,
         Math.min(
@@ -30751,6 +30851,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.isolateSameProxyKeepAlive = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
+  document.querySelector<HTMLInputElement>("#modal-shared-ip-warning-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.sharedIpWarningEnabled = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
   document.querySelector<HTMLInputElement>("#modal-protocol-transport-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.enableProtocolTransport = (ev.currentTarget as HTMLInputElement).checked;
@@ -33403,6 +33508,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           globalShortcut: currentModal.globalShortcut.trim(),
           autoApprove: currentModal.autoApprove,
           isolateSameProxyKeepAlive: currentModal.isolateSameProxyKeepAlive,
+          sharedIpWarningEnabled: currentModal.sharedIpWarningEnabled,
           maxWarmDesktopViews: currentModal.maxWarmDesktopViews,
           idleReclaimMins: currentModal.idleReclaimMins,
           silentSyncIntervalMins: currentModal.silentSyncIntervalMins,
