@@ -18,7 +18,7 @@
   "bundle": {
     "active": true,
     "shortDescription": "AI 助手账号切换器",
-    "targets": ["dmg", "nsis"],
+    "targets": ["dmg", "nsis", "deb", "appimage"],
     "macOS": {
       "minimumSystemVersion": "13.0"
     },
