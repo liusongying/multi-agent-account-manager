@@ -410,6 +410,23 @@ export interface IpPurityReport {
   sources: string[];
 }
 
+export type TunBypassStatus =
+  | "no_tun"
+  | "bypassed"
+  | "tun_not_bypassed"
+  | "bypass_fallback"
+  | "unsupported";
+
+export interface NetworkDiag {
+  detectedTunIface?: string;
+  physicalIface?: string;
+  tunBypassStatus: TunBypassStatus | string;
+  systemProxyUrl?: string;
+  dnsMode?: string;
+  nodeEndpoint?: string;
+  warnings?: string[];
+}
+
 export interface ProxyTestResult {
   ok: boolean;
   latencyMs: number;
@@ -425,6 +442,8 @@ export interface ProxyTestResult {
   relayIp?: string;
   relayLocation?: string;
   landingLabel?: string;
+  networkDiag?: NetworkDiag | null;
+  testRunId?: string;
 }
 
 export interface QuotaDetail {
@@ -446,6 +465,7 @@ export interface SubscriptionNode {
   port: number;
   outbound: unknown;
   enabled: boolean;
+  dnsServers?: string[];
 }
 
 export interface ProxyPool {
@@ -515,6 +535,7 @@ export type GroupReplyStatus =
   | "queued"
   | "sending"
   | "streaming"
+  | "reconciling"
   | "waiting_approval"
   | "done"
   | "needs_auth"
@@ -1091,12 +1112,24 @@ export interface LotteryPublicWinner {
   prizeKind: string;
 }
 
+export interface LotteryRoundEntry {
+  round: LotteryRound;
+  previewMode?: boolean;
+  needEmailBind: boolean;
+  joined: boolean;
+  eligible: boolean;
+  ineligibleReason: string;
+  myWin: LotteryWinItem | null;
+  winners: LotteryPublicWinner[];
+}
+
 export interface LotteryCurrentPayload {
   loggedIn: boolean;
   previewMode?: boolean;
   needEmailBind: boolean;
   unclaimedCount?: number;
   round: LotteryRound | null;
+  rounds?: LotteryRoundEntry[];
   joined: boolean;
   eligible: boolean;
   ineligibleReason: string;
