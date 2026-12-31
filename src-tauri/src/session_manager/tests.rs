@@ -3035,8 +3035,22 @@
 
     let rel = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("约 3 天后重置"), now).unwrap();
     assert!((rel as i64 - (now + 3 * 86_400_000) as i64).abs() < 2_000);
-    let iso = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("2026-12-31"), now);
-    assert!(iso.is_some());
+    // 动态构造未来日期（now + 7 天）格式化为 YYYY-MM-DD，避免硬编码日期随真实时间流逝变成"过去日期"导致断言永久失败
+    let future_iso = {
+      let days = ((now + 7 * 86_400_000) / 86_400_000) as i64;
+      let z = days + 719_468;
+      let era = z.div_euclid(146_097);
+      let doe = z.rem_euclid(146_097);
+      let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+      let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+      let mp = (5 * doy + 2) / 153;
+      let d = doy - (153 * mp + 2) / 5 + 1;
+      let m = if mp < 10 { mp + 3 } else { mp - 9 };
+      let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+      format!("{y:04}-{m:02}-{d:02}")
+    };
+    let iso = super::accounts_proxy::parse_muse_weekly_reset_ms(Some(future_iso.as_str()), now);
+    assert!(iso.is_some(), "future ISO date {future_iso} should parse");
     let en = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("Dec 31"), now);
     assert!(en.is_some());
     let zh = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("12月31日"), now);
