@@ -3035,8 +3035,9 @@
 
     let rel = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("约 3 天后重置"), now).unwrap();
     assert!((rel as i64 - (now + 3 * 86_400_000) as i64).abs() < 2_000);
-    // 动态构造未来日期（now + 7 天）格式化为 YYYY-MM-DD，避免硬编码日期随真实时间流逝变成"过去日期"导致断言永久失败
-    let future_iso = {
+    // 动态构造未来日期（now + 7 天）并派生三种格式的字符串，避免硬编码日期随真实时间流逝
+    // 变成"过去日期"导致断言（带年份 ISO / 无年份英文 / 无年份中文）间歇性失败
+    let (fut_y, fut_m, fut_d) = {
       let days = ((now + 7 * 86_400_000) / 86_400_000) as i64;
       let z = days + 719_468;
       let era = z.div_euclid(146_097);
@@ -3047,14 +3048,24 @@
       let d = doy - (153 * mp + 2) / 5 + 1;
       let m = if mp < 10 { mp + 3 } else { mp - 9 };
       let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
-      format!("{y:04}-{m:02}-{d:02}")
+      (y, m, d)
     };
+    let future_iso = format!("{fut_y:04}-{fut_m:02}-{fut_d:02}");
+    const EN_MONTHS: [&str; 12] = [
+      "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let future_en = format!(
+      "{} {}",
+      EN_MONTHS[(fut_m - 1) as usize],
+      fut_d
+    );
+    let future_zh = format!("{fut_m}月{fut_d}日");
     let iso = super::accounts_proxy::parse_muse_weekly_reset_ms(Some(future_iso.as_str()), now);
     assert!(iso.is_some(), "future ISO date {future_iso} should parse");
-    let en = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("Dec 31"), now);
-    assert!(en.is_some());
-    let zh = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("12月31日"), now);
-    assert!(zh.is_some());
+    let en = super::accounts_proxy::parse_muse_weekly_reset_ms(Some(future_en.as_str()), now);
+    assert!(en.is_some(), "future EN date {future_en} should parse");
+    let zh = super::accounts_proxy::parse_muse_weekly_reset_ms(Some(future_zh.as_str()), now);
+    assert!(zh.is_some(), "future ZH date {future_zh} should parse");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
